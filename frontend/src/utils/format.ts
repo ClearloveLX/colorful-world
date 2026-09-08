@@ -1,4 +1,4 @@
-import type { MediaKind } from '../types'
+import type { MediaItem, MediaKind } from '../types'
 
 /** 视作视频/音频的类型集合（用于播放器、时长、角标展示） */
 const VIDEO_TYPES = ['mp4', 'avi', 'mov', 'mkv', 'webm', 'mpeg', 'mpg', 'm4v', 'mp3', 'm4a']
@@ -60,4 +60,15 @@ export function formatDurationZh(ms?: number | null): string | null {
 export function stripMediaExtension(title: string): string {
   const m = title.match(/^(.*?)(\.(jpg|jpeg|png|gif|webp|bmp|tiff|svg|mp4|avi|mov|mkv|webm|mpeg|mpg|m4v|mp3|m4a))$/i)
   return m ? m[1] : title
+}
+
+/**
+ * 卡片 / 胶片条封面地址：优先库内缩略图 → /api/thumb 按需生成 → 原文件兜底。
+ * MediaCard 与 Lightbox 胶片条共用，避免两处规则漂移。
+ */
+export function coverUrl(item: Pick<MediaItem, 'thumbnail_path' | 'file_path'>): string {
+  if (item.thumbnail_path) return item.thumbnail_path
+  const p = item.file_path || ''
+  if (p.includes('/api/file?path=')) return p.replace('/api/file?path=', '/api/thumb?path=')
+  return p
 }

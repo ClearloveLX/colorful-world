@@ -82,6 +82,7 @@ This is a **local media gallery** for browsing, filtering, and managing images/v
 - Tkinter-based image classifier (`ImageClassifierApp`). Used for initial ingestion and tagging workflow. Shares the same `Database` and `FileManager` classes.
 - `run.bat` auto-creates venv, installs `requirements.txt`, sets `CW_DATA_ROOT` (preferring `L:\data` if it exists), then launches `main.py`.
 - The GUI has three main panels: **source folder browser** (scan directories for media), **classification workspace** (view one image at a time, assign models/tags, rate heat, copy/move to output or good folders), and **database browser** (query and edit existing records). Keyboard shortcuts drive the classification workflow for speed.
+- **EXIF orientation (don't regress)**: PIL's `Image.open` ignores the EXIF `Orientation` tag, so phone/camera portrait photos (typically `Orientation=6`, needs 90° CW to display upright) appear rotated 90° left unless transposed. All main.py still-image display/load paths go through the module-level `_apply_exif_orientation()` (`ImageOps.exif_transpose`, returns a file-handle-independent image): `get_preview_image()` (canvas/preload/查看大图) and `load_image_from_base64()` (model previews). `Database.save_image_data()` records width/height from the transposed image. Video frames (cv2) and GIFs are excluded.
 - **External file opening** (`open_file_externally`, module-level): fallback chain `ShellExecuteW` → `os.startfile` → `rundll32 url.dll,FileProtocolHandler` → `explorer`; always uses `subprocess.Popen` with argument lists (never `cmd /c start`) to avoid command injection. Used by the video preview panel's "系统播放器打开" button.
 - **Batch import** (工具栏"批量导入"按钮): 一次选好**模特(必选)**和标签后整文件夹一键入库——可递归子文件夹(默认关)；按 MD5 跳过已导入(`Database.get_file_by_md5`，默认关)，重复/失败的文件保留在源文件夹；默认**剪切**（与单文件保存一致，可改为复制）；目录规则与单文件保存完全一致：入库到 `data/good/<模特ID>/<001|002|…>/<文件ID><扩展名>`，图片每子文件夹 1000 个、视频/音频每子文件夹 500 个（`_resolve_good_subfolder`，满额自动滚动序号）；图片写尺寸、视频/音频写元数据、视频自动提取首帧缩略图；后台线程跑任务，进度经 `root.after` 回主线程刷新。
 - Video preview panel: Ctrl+S saves the selected video (ignores repeats while a save is running); closing the panel (`on_close2`) must set `gen_state["cancel"]=True` and cancel the `after_id` to stop the thumbnail worker thread. Auto-save: enabling it asks for confirmation (`askyesno`), `save_image()` has a `_saving` re-entry guard, and the loop auto-disables itself when the list is empty.
@@ -112,8 +113,9 @@ IDs are UUIDs (hex, no dashes). The database auto-migrates on every startup (`in
 - `tests/test_media_detector.py` — magic-byte/extension media detection and `media_kind` DB storage/filter
 - `tests/test_open_video_external.py` — `open_file_externally()` fallback chain (ShellExecuteW → startfile → rundll32 → explorer)
 - `tests/test_video_preview_helpers.py` — Tkinter GUI video preview helpers (LRU cache, image resize)
+- `tests/test_exif_orientation.py` — EXIF `Orientation` transposition (`_apply_exif_orientation`): orientation 6/8 upright display, no-tag images unchanged, result independent of closed source
 - `tests/test_video_toolbar_layout.py` — Tkinter toolbar row placement
-- `frontend/src/utils/*.test.ts` — vitest unit tests (cardWidth, toggleGroupOpen, scrollToTop)
+- `frontend/src/utils/*.test.ts` — vitest unit tests (cardWidth, toggleGroupOpen, scrollToTop, motion: clamp/lerp/scrollProgress/tiltFromPointer)
 - No `conftest.py` or pytest fixtures exist
 
 ### Frontend State Management
@@ -121,23 +123,41 @@ IDs are UUIDs (hex, no dashes). The database auto-migrates on every startup (`in
 - "Routing" is done via a single `?mode=edit` URL search parameter + `popstate` events.
 - `Filters` and `MediaGrid` receive filter state + callbacks as props; `MediaGrid` passes down to `MediaCard`, `Lightbox`, `BulkBar`, `TagPicker`.
 - Key refs: `idleTimerRef`, `abortControllerRef`, `IntersectionObserver`, `ResizeObserver`, `filterKeyRef` (to discard stale responses).
-- **Card width slider**: `frontend/src/utils/cardWidth.ts` persists a sanitized 180–360px width to `localStorage` (`cw_card_width`); the slider saves only on pointerup/keyup (not on every change event).
+- **Card width slider**: `frontend/src/utils/cardWidth.ts` persists a sanitized 180–360px width to `localStorage` (`cw_card_width`); the slider saves only on pointerup/keyup (not on every change event). It lives **only** in the floating `CommandBar`.
+- **CommandBar** (`components/CommandBar.tsx`): sticky glass bar at the top of the main column and the **single home for every view + quick-filter control** — media-kind segmented, sort segmented, 换一批, 强关联 toggle, 热度 min/max, name search, loaded count, density slider, reset. It is stateless; `App.tsx` passes the lifted state. `MediaGrid` reports `{loaded, hasMore, loading}` up via `onStatsChange`. The sidebar (`Filters`) deliberately carries **no** view/filter controls — only content selection: 已选 chips, 模特 picker, 标签 picker, 系统设置 (edit mode). Don't re-add 强关联/热度/类型/排序/搜索/宽度 to the sidebar; it was intentionally deduplicated.
+- **CommandBar layout gotchas**: the bar is one flex row that wraps instead of hiding controls. Active segments use a brand-blue pill (same accent as the 强关联 toggle). `.cmdbar-search` is `flex: 1 1 auto; max-width: 560px` and its `<input>` needs an explicit `flex-basis` (`flex: 1 1 110px`) — an input's default `size=20` intrinsic width (~180px) otherwise pushes the whole row into a second line at 1600px. A `ResizeObserver` writes the measured height to `--cmdbar-h`, which `.bulk-bar` / `.toast` use for their sticky offsets (don't hard-code those offsets again).
+- **Scroll progress**: `App.tsx` writes `strokeDashoffset` on the back-to-top ring directly (no React state) inside an rAF-throttled scroll handler; only the `showTop`/`scrolled` booleans are stateful.
 - **Edit-mode exit sync**: MediaGrid's "exit select mode" deletes the `?mode=edit` URL param via `history.replaceState` AND manually dispatches a `PopStateEvent` — `replaceState` alone doesn't fire `popstate`, which would leave `App.tsx`'s `editMode` stale (settings panel + 15s polling keep running).
 
 ### CSS Architecture
-- Single file: `frontend/src/styles.css` (~2000 lines). No CSS modules, no Tailwind, no CSS-in-JS.
-- Dark theme with warm gold accent (`#b89a67`). Design tokens in `:root` block: surfaces (4 levels), borders (3), text (3), accent colors, semantic colors, shadows (6), radii (7), motion easings.
-- Naming: semantic kebab-case (`.lock-overlay`, `.card-cover`, `.bulk-bar`).
+- Single file: `frontend/src/styles.css` (~3000 lines). No CSS modules, no Tailwind, no CSS-in-JS.
+- Dark theme, brand blue accent (`#6799fe`) + white-glass surfaces. Design tokens in `:root`: surfaces (4 levels), borders (3), text (3), accent colors, semantic colors, shadows (6), radii (7), motion easings.
+- Naming: semantic kebab-case (`.lock-overlay`, `.card-cover`, `.bulk-bar`). New effect layer is appended under the `酷炫增强层` banner; keep new rules there (before the `prefers-reduced-motion` block) so the global reduced-motion override stays last.
 - Responsive: 1200px (sidebar narrows), 920px (sidebar collapses to top), 640px (tight), `prefers-reduced-motion`.
+- **Legacy accent warning**: the old warm-gold `#b89a67` palette is gone — do not reintroduce it; use `--accent` / white-glass tokens.
 
 ### Frontend Performance Patterns
 - **IntersectionObserver** for infinite scroll (sentinel div) and lazy image loading (`rootMargin: 80px`)
 - **ResizeObserver** for masonry column recalculation
-- **requestAnimationFrame** for heat animation, drag selection rect, scroll auto-scroll
+- **requestAnimationFrame** for heat animation, drag selection rect, scroll auto-scroll, card tilt, ambient cursor, zoom panning
 - **Stale request discarding**: `filterKeyRef` checks before applying results to prevent race conditions
 - **Optimistic updates** for like/dislike
 - **Per-model limit** in random mode (max 2 items per model per page)
 - **Video prefetching**: adjacent video files pre-fetched (first 64KB via Range request) when lightbox is open
+- **Video hover preview**: `MediaCard` mounts a muted `<video>` after 420ms of pointer dwell (module-level `activePreview` keeps it to one at a time), starts at ~18% of duration, auto-stops after 12s or on error (`previewBrokenRef` prevents retry loops). Only for `pointerType === 'mouse'`.
+- **Card 3D tilt (don't regress — read this before touching card CSS)**:
+  - The outer `.card` must NEVER carry a `transform`; it is the stable hit area. All visuals/animation live on the inner `.card-tilt`.
+  - **`perspective: 720px` must stay on `.card` (the parent), NOT inside `.card-tilt`'s `transform`.** With `perspective()` in the animated element's own transform, Chrome's hit testing diverges from what it paints (measured ~15px on the like button) — visible buttons become unclickable and dead zones appear. Parent perspective keeps `getBoundingClientRect` / `elementFromPoint` / painted pixels aligned within ~1px.
+  - Tilt math uses a cached **cover zone** built from `cover.offsetLeft/offsetTop/offsetWidth/offsetHeight` + the untransformed outer rect (never `getBoundingClientRect()` of a transformed element) → no "pointer → tilt → rect change → tilt" feedback loop, no jitter.
+  - Tilt/glare track the pointer only over the cover (±10px, +28px below). Moving into the info area **freezes** the current angle instead of resetting (`tiltWrite.cancel()` and return): the 3D look persists while you click, and the geometry never changes under the cursor → buttons don't drift. Leaving the card resets with the spring transition.
+  - Entering a card directly over the info area applies a one-shot gentle tilt (max 5°) after a **180ms delay**, so an immediate click can never land mid-transform.
+  - The hover lift/scale (`--tilt-lift: -7px`, `--tilt-scale: 1.014`) is constant for the whole hover (`.card:hover .card-tilt`), so crossing cover→info never shifts geometry.
+  - Tilt is disabled in edit/select mode (`selectable`) and when the effects switch is off (`useEffectsEnabled()`).
+- **Effects switch (`utils/effects.ts`, don't bypass it)**: all pointer effects (3D tilt, glare, ambient cursor, magnetic buttons, video hover preview) gate on `useEffectsEnabled()` / `getEffectsEnabled()` — **never on `prefersReducedMotion()` directly**. The switch defaults to ON and persists in `localStorage.cw_effects`; it writes `<html data-effects="on|off">`. Reason: Windows "best performance" mode, RDP and some power settings report `prefers-reduced-motion: reduce`, which used to silently kill every effect and look like a regression. `main.tsx` calls `initEffects()` before render. CSS keeps the reduced-motion override scoped to `html:not([data-effects="on"])` so an explicit opt-in wins.
+- **Pointer gating**: use `e.pointerType === 'mouse'` (not `matchMedia('(hover: hover)')` — that also reports false in headless Chromium, which breaks automated verification).
+- **Search debounce**: `MediaGrid` keeps a local `searchTerm` state debounced 250ms from the `nameSearch` prop; all fetch/filter code uses `searchTerm` so typing does not fire one request per keystroke.
+- **Lightbox hint bar**: `pokeHints` is throttled to 400ms and only re-renders on hidden→visible transitions (the backdrop receives a mousemove for every frame).
+- **Blur-up placeholders**: `.img-placeholder` reuses the cover URL as a blurred background (same cache entry, no extra request) and `imgFade` animates `opacity` + `filter: blur()` with `backwards` fill so it never overrides the hover zoom.
 - **Masonry layout**: custom shortest-column algorithm via `useMemo`, no CSS Grid masonry, no third-party library
 - **Skeleton loading**: 24 placeholder cards before first page loads
 - No `React.lazy` / `Suspense` — entire app is one bundle
@@ -145,14 +165,21 @@ IDs are UUIDs (hex, no dashes). The database auto-migrates on every startup (`in
 ### Frontend Component Tree
 ```
 App
-├── Filters (sidebar: model/tag pickers, sort order, heat range, name search, system settings)
+├── AmbientCursor (pointer-following aurora glow — fixed layer, rAF-lerped, mouse only)
+├── CommandBar (sticky glass bar: kind/sort segmented, 换一批, 强关联, 热度, search, count, density, effects switch, reset — the only home for view/filter controls)
+├── Filters (sidebar: selected chips, model/tag pickers, system settings — no view controls)
 └── MediaGrid (masonry layout, infinite scroll, bulk select mode)
-    ├── MediaCard (thumbnail, models, tags, heat/like/dislike buttons, tilt/ripple effects)
-    ├── Lightbox (full-size viewer with prev/next, metadata sidebars — uses createPortal)
+    ├── MediaCard (thumbnail, models, tags, heat/like/dislike, 3D tilt + glare, video hover preview, audio EQ)
+    ├── Lightbox (full-size viewer with prev/next, image-derived blurred ambient, position counter, keyboard hints — uses createPortal)
+    │   ├── ZoomableImage (wheel zoom anchored at pointer, drag pan, double-click, +/-/0 keys)
+    │   ├── AudioPlayer (album art + EQ + seek/volume; used for media_kind=audio)
+    │   └── LightboxFilmstrip (windowed thumbnail strip, active tile auto-scrolled into view)
     ├── VideoPlayer (custom video element wrapper — speed menu via createPortal)
     ├── TagPicker (modal for bulk tag add/remove — uses createPortal)
     └── BulkBar (selection toolbar: add/remove tags, adjust heat, select all/clear)
 ```
+
+Media kind in the lightbox is decided by `mediaKindOf()` (not `isVideoFile()`, which also returns true for audio): `video` → VideoPlayer, `audio` → AudioPlayer, otherwise → ZoomableImage.
 
 ### Backend Data Flow (typical `/api/media` request)
 1. Parse query params via FastAPI `Query()`
@@ -206,6 +233,7 @@ The server uses a **module-level singleton** `db = Database()` — no FastAPI `D
 **SPA:**
 - `GET /` — serves `index.html`, with password rotation unless `CW_PASSWORD_ROTATE=0`
 - `GET /{path}` — SPA fallback to `index.html` (only when `frontend/dist/` exists)
+- **Both index.html responses must carry `Cache-Control: no-cache, no-store, must-revalidate`** (`_serve_index()` + `_NO_CACHE_HEADERS` in server.py, covered by `SpaCacheHeaderTestCase`). Without it browsers heuristically cache the SPA entry and keep loading the previous asset hashes after a rebuild — the page looks unchanged and "fixes don't arrive".
 
 ### Startup Flow (`start.ps1`)
 1. Ensures Python venv exists, installs backend deps (fastapi, uvicorn, etc.)

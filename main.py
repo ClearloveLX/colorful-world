@@ -9,7 +9,7 @@ import io
 import re
 import queue
 import threading
-from PIL import Image, ImageTk, ImageDraw
+from PIL import Image, ImageOps, ImageTk, ImageDraw
 import cv2
 from pathlib import Path
 from datetime import datetime
@@ -34,6 +34,18 @@ def _win_logical_cmp(a, b):
         return ctypes.windll.Shlwapi.StrCmpLogicalW(str(a), str(b))
     except Exception:
         return (a > b) - (a < b)
+
+
+def _apply_exif_orientation(img):
+    """应用 EXIF Orientation 标签，返回方向正确且与文件句柄无关的新图片。
+
+    PIL 的 Image.open 默认忽略 EXIF Orientation（手机/相机竖拍照片通常为 6，
+    需要顺时针转 90° 才正立），直接显示会横躺 90°——这就是"部分图片向左转 90°"的根源：
+    只有带 Orientation 标签的照片受影响，截图/PNG/无标签图不受影响。
+    这里统一用 ImageOps.exif_transpose 转正；无标签时返回拷贝，避免依赖已关闭的文件句柄。
+    """
+    out = ImageOps.exif_transpose(img)
+    return out.copy() if out is img else out
 
 
 def build_video_preview_images(frame_img, display_size=(170, 110), full_max_width=1024):
@@ -226,12 +238,13 @@ class ImageClassifierApp:
             # 尝试解码base64字符串
             image_data = base64.b64decode(base64_string)
             img = Image.open(io.BytesIO(image_data))
-            return img
+            return _apply_exif_orientation(img)
         except Exception:
             # 如果不是base64，可能是文件路径（兼容旧数据）
             if os.path.exists(base64_string):
                 try:
-                    return Image.open(base64_string)
+                    with Image.open(base64_string) as img:
+                        return _apply_exif_orientation(img)
                 except Exception:
                     return None
             return None
@@ -1683,7 +1696,7 @@ class ImageClassifierApp:
             d.text((320, 180), '♪', anchor='mm', fill='#2563eb', align='center')
             return img
         with Image.open(path) as img:
-            return img.copy()
+            return _apply_exif_orientation(img)
 
     def is_video_path(self, path):
         ext = os.path.splitext(path)[1].lower()

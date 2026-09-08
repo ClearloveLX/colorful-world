@@ -276,6 +276,54 @@ export async function bulkRemoveTags(fileIds: string[], tagIds: string[]): Promi
   return r.json()
 }
 
+
+export type BulkChangeModelResult = {
+  ok: boolean
+  updated: number
+  skipped: number
+  errors: number
+  moved: number
+  moved_files?: number
+}
+
+export async function bulkChangeModel(
+  fileIds: string[],
+  second: string,
+  third?: string | { oldModelId?: string; moveFiles?: boolean },
+  fourth?: boolean,
+): Promise<BulkChangeModelResult> {
+  // 兼容两种调用：bulkChangeModel(ids, newModelId, {oldModelId, moveFiles})
+  // 或 bulkChangeModel(ids, oldModelId, newModelId, moveFiles)
+  let newModelId: string
+  let oldModelId: string | undefined
+  let moveFiles = true
+  if (typeof third === 'string') {
+    oldModelId = second
+    newModelId = third
+    if (typeof fourth === 'boolean') moveFiles = fourth
+  } else {
+    newModelId = second
+    oldModelId = third?.oldModelId
+    moveFiles = third?.moveFiles ?? true
+  }
+  const r = await fetch(`${API_BASE}/files/bulk/models`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      file_ids: fileIds,
+      new_model_id: newModelId,
+      model_ids: [newModelId],
+      old_model_id: oldModelId,
+      move_files: moveFiles,
+    }),
+  })
+  if (!r.ok) throw new Error(String(r.status))
+  return r.json()
+}
+
+
+export const bulkChangeModels = bulkChangeModel
+
 export async function fetchTrueRandomCacheSettings(): Promise<TrueRandomCacheSettings> {
   return await getRetry<TrueRandomCacheSettings>('/settings/true-random-cache')
 }

@@ -10,7 +10,7 @@ import threading
 import time as _time
 from datetime import datetime
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageOps
 
 # 与 simple_server 的 dual import 路径保持一致：
 # 直接以 data.database 运行时用 services.media_detector，作为 backend.data.database 导入时用 backend.services.media_detector。
@@ -2000,7 +2000,9 @@ class Database:
             height = None
             try:
                 with Image.open(image_path) as img:
-                    width, height = img.size
+                    # 尺寸按转正后的方向记录（exif_transpose 应用 EXIF Orientation，
+                    # 手机竖拍照片不会被记成横的宽高）
+                    width, height = ImageOps.exif_transpose(img).size
             except Exception:
                 pass
             

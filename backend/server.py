@@ -24,12 +24,15 @@ logger = logging.getLogger("colorfulworld")
 from typing import List
 from pydantic import BaseModel
 
-from backend.data.database import Database, resolve_abs
+from backend.data.database import Database, resolve_abs, to_rel
 from backend.services.media_detector import (
     MEDIA_KIND_AUDIO,
     MEDIA_KIND_IMAGE,
     MEDIA_KIND_UNKNOWN,
     MEDIA_KIND_VIDEO,
+    IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    AUDIO_EXTENSIONS,
 )
 
 # CORS 白名单：生产同源访问不经过 CORS；仅 Vite dev (4398→4396) 与同源端口需要放行
@@ -390,6 +393,18 @@ def get_media(
         effective_order = order or 'recent'
         cache_enabled = db.get_true_random_cache_enabled()
         use_true_random_cache = bool(edit_mode and true_random and effective_order == 'random' and cache_enabled)
+        # 随机模式首屏（无任何筛选、非编辑模式）进程内缓存：刷新页面直接命中
+        random_page1_seed = None
+        if (effective_order == 'random' and page == 1 and not edit_mode
+                and not use_true_random_cache and seed
+                and not mset and not tset and not exset
+                and not name and min_heat is None and max_heat is None
+                and kind is None):
+            cached_payload = _RANDOM_PAGE1_CACHE.get(seed)
+            if cached_payload is not None:
+                _RANDOM_PAGE1_CACHE.move_to_end(seed)
+                return cached_payload
+            random_page1_seed = seed
         blacklist_cache_key = None
         if use_true_random_cache:
             blacklist_cache_key = _build_true_random_cache_key(
@@ -514,7 +529,7 @@ def get_media(
                 "created_at": f.get("created_at"),
             })
         has_more = len(rows) == page_size
-        return {
+        payload = {
             "items": result,
             "hasMore": has_more,
             "true_random_cache": {
@@ -523,6 +538,12 @@ def get_media(
                 "cached_count": db.count_true_random_cache(),
             },
         }
+        if random_page1_seed is not None:
+            _RANDOM_PAGE1_CACHE[random_page1_seed] = payload
+            _RANDOM_PAGE1_CACHE.move_to_end(random_page1_seed)
+            while len(_RANDOM_PAGE1_CACHE) > _RANDOM_PAGE1_CACHE_MAX:
+                _RANDOM_PAGE1_CACHE.popitem(last=False)
+        return payload
     except Exception as e:
         logger.exception("get_media error")
         raise HTTPException(status_code=500, detail="internal error")
@@ -623,7 +644,8 @@ def _bulk_update_heat(file_ids: List[str], delta: int):
     updated = 0
     skipped = 0
     errors = 0
-    for fid in (file_ids or []):
+    seen_file_ids = list(dict.fromkeys([str(fid) for fid in (file_ids or []) if str(fid).strip()]))
+    for fid in seen_file_ids:
         try:
             row = db.get_file_by_id(fid)
             if not row:
@@ -651,7 +673,8 @@ def _bulk_blacklist(file_ids: List[str]):
     skipped = 0
     errors = 0
     root = os.path.abspath(DATA_ROOT)
-    for fid in (file_ids or []):
+    seen_file_ids = list(dict.fromkeys([str(fid) for fid in (file_ids or []) if str(fid).strip()]))
+    for fid in seen_file_ids:
         try:
             row = db.get_file_by_id(fid)
             if not row:
@@ -686,7 +709,264 @@ def _bulk_blacklist(file_ids: List[str]):
             errors += 1
     return {"ok": True, "updated": updated, "skipped": skipped, "errors": errors}
 
+
+def _resolve_model_subfolder(model_id, media_kind=None, ext_l=''):
+    """与桌面端保存一致的目录规则：data/good/<模特ID>/<3位序号>/。
+
+    图片每子文件夹最多 1000 个，视频/音频每子文件夹最多 500 个，
+    满额自动滚动到下一个序号文件夹。
+    """
+    base_folder = os.path.join(DATA_ROOT, "good", str(model_id))
+    os.makedirs(base_folder, exist_ok=True)
+    kind = (media_kind or '')
+    is_av = kind in (MEDIA_KIND_VIDEO, MEDIA_KIND_AUDIO) or (
+        not kind and ext_l in (VIDEO_EXTENSIONS | AUDIO_EXTENSIONS)
+    )
+    if is_av:
+        limit = 500
+        allowed = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+        def count_in(folder):
+            return sum(
+                1 for f in os.listdir(folder)
+                if os.path.isfile(os.path.join(folder, f))
+                and os.path.splitext(f)[1].lower() in allowed
+            )
+    else:
+        limit = 1000
+        allowed = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+        def count_in(folder):
+            return sum(
+                1 for f in os.listdir(folder)
+                if os.path.isfile(os.path.join(folder, f))
+                and os.path.splitext(f)[1].lower() in allowed
+            )
+    subs = []
+    try:
+        subs = [n for n in os.listdir(base_folder)
+                if os.path.isdir(os.path.join(base_folder, n)) and n.isdigit()]
+    except Exception:
+        subs = []
+    if not subs:
+        sub_name = "001"
+    else:
+        last = sorted(subs)[-1]
+        last_folder = os.path.join(base_folder, last)
+        try:
+            cnt = count_in(last_folder)
+        except Exception:
+            cnt = 0
+        if cnt >= limit:
+            sub_name = f"{int(last) + 1:03d}"
+        else:
+            sub_name = last
+    target_folder = os.path.join(base_folder, sub_name)
+    os.makedirs(target_folder, exist_ok=True)
+    return target_folder
+
+
+def _unique_destination(folder, filename, timestamp=None):
+    """目标同名时追加时间戳，避免覆盖已有文件。"""
+    target = os.path.join(folder, filename)
+    if not os.path.exists(target):
+        return target
+    name, ext = os.path.splitext(filename)
+    ts = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    candidate = os.path.join(folder, f"{name}_{ts}{ext}")
+    n = 1
+    while os.path.exists(candidate):
+        n += 1
+        candidate = os.path.join(folder, f"{name}_{ts}_{n}{ext}")
+    return candidate
+
+
+def _move_file_to_model_folder(row, new_model_id):
+    """把单个文件移动到新模特文件夹，返回 (新绝对路径, 是否移动, 新缩略图绝对路径或None, 错误信息)。"""
+    src = _resolve_db_file_path(row.get('file_path') or '')
+    if not src:
+        return None, False, None, 'invalid'
+    src = os.path.abspath(src)
+    if not os.path.isfile(src):
+        return None, False, None, 'missing'
+
+    media_kind = row.get('media_kind') or None
+    ext_l = os.path.splitext(src)[1].lower()
+    target_folder = _resolve_model_subfolder(new_model_id, media_kind=media_kind, ext_l=ext_l)
+    filename = os.path.basename(src) or (row.get('file_name') or '')
+    if not filename:
+        return None, False, None, 'invalid'
+    dest = os.path.join(target_folder, filename)
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dest)):
+        # 已经在目标模特文件夹中，只需更新关联
+        return dest, False, None, None
+    if os.path.exists(dest):
+        dest = _unique_destination(target_folder, filename)
+
+    shutil.move(src, dest)
+
+    # 同步移动同目录下的缩略图（视频首帧等），保持新路径可访问
+    new_thumb = None
+    thumb_src = row.get('thumbnail_path')
+    if thumb_src:
+        thumb_abs = _resolve_db_file_path(thumb_src)
+        if thumb_abs and os.path.isfile(thumb_abs):
+            thumb_abs = os.path.abspath(thumb_abs)
+            thumb_name = os.path.basename(thumb_abs)
+            thumb_dest = os.path.join(target_folder, thumb_name)
+            if os.path.normcase(thumb_abs) != os.path.normcase(thumb_dest):
+                if os.path.exists(thumb_dest):
+                    thumb_dest = _unique_destination(target_folder, thumb_name)
+                shutil.move(thumb_abs, thumb_dest)
+                new_thumb = thumb_dest
+            else:
+                new_thumb = thumb_dest
+    return dest, True, new_thumb, None
+
+
+def _bulk_change_model(file_ids, new_model_id, old_model_id=None, move_files=True):
+    """批量更换文件模特：更新 file_models，并把文件移动到新模特文件夹。
+
+    new_model_ids 支持单个 id 或 id 列表；物理文件统一移动到第一个新模特文件夹。
+    """
+    if isinstance(new_model_id, str):
+        new_model_ids = [new_model_id]
+    elif isinstance(new_model_id, (list, tuple)):
+        new_model_ids = list(new_model_id)
+    else:
+        new_model_ids = [new_model_id] if new_model_id else []
+    new_model_ids = list(dict.fromkeys([str(m) for m in (new_model_ids or []) if str(m).strip()]))
+    if not new_model_ids:
+        raise HTTPException(status_code=400, detail="new model id required")
+    for mid in new_model_ids:
+        if not db.get_model(mid):
+            raise HTTPException(status_code=404, detail="new model not found")
+    if old_model_id and not db.get_model(old_model_id):
+        raise HTTPException(status_code=404, detail="old model not found")
+    new_model_id = new_model_ids[0]
+
+    updated = 0
+    skipped = 0
+    errors = 0
+    moved = 0
+
+    seen_file_ids = list(dict.fromkeys([str(fid) for fid in (file_ids or []) if str(fid).strip()]))
+    for fid in seen_file_ids:
+        try:
+            row = db.get_file_by_id(fid)
+            if not row:
+                skipped += 1
+                continue
+            current_models = []
+            if old_model_id:
+                current_models = db.get_file_models(fid)
+                if not any(m['id'] == old_model_id for m in current_models):
+                    skipped += 1
+                    continue
+
+            new_path = None
+            new_thumb = None
+            moved_this = False
+            if move_files:
+                new_path, moved_this, new_thumb, err = _move_file_to_model_folder(row, new_model_id)
+                if err:
+                    if err != 'missing':
+                        # 路径异常/非法时保留原记录，避免数据库与磁盘不一致
+                        errors += 1
+                        continue
+                    # 文件不存在时仍更新模特信息；只是无法完成物理移动
+                else:
+                    db.update_file(fid, file_path=to_rel(new_path, DATA_ROOT), file_name=os.path.basename(new_path))
+                    if new_thumb:
+                        db.update_file_thumbnail(fid, to_rel(new_thumb, DATA_ROOT))
+            elif row.get('file_path'):
+                new_path = row['file_path']
+
+            if old_model_id:
+                # 只把指定旧模特换成新模特，保留文件的其他模特关联
+                final_model_ids = [m['id'] for m in current_models if m['id'] != old_model_id]
+                for mid in new_model_ids:
+                    if mid not in final_model_ids:
+                        final_model_ids.append(mid)
+            else:
+                final_model_ids = list(new_model_ids)
+            db.set_file_models(fid, final_model_ids)
+            updated += 1
+            if moved_this:
+                moved += 1
+        except Exception:
+            errors += 1
+
+    return {"ok": True, "updated": updated, "skipped": skipped, "errors": errors, "moved": moved, "moved_files": moved}
+
 _RANGE_CHUNK_SIZE = 1024 * 1024  # 1MB 分块流式，避免大文件整读进内存
+
+_THUMB_MAX_PIXELS = 480  # 缩略图长边（px），卡片显示足够，原图加载的瓶颈即在于此
+_THUMB_QUALITY = 80
+
+# 默认「随机」首屏缓存：seed 按天变化（App 端 seed=YYYYMMDD），无筛选时首页结果一天内稳定。
+# RANDOM() 全表排序约 0.6s，是每次刷新"鱼骨等待"的主要来源；进程内缓存命中后 ≈0.1s。
+_RANDOM_PAGE1_CACHE: "OrderedDict[int, dict]" = OrderedDict()
+_RANDOM_PAGE1_CACHE_MAX = 3  # 只保留最近 3 个 seed（3 天）
+
+def _ensure_thumbnail(p: str, out_path: str) -> None:
+    """为媒体文件生成缩略图（图片 resize / 视频首帧），临时文件 + 原子替换写入。"""
+    ext = os.path.splitext(p)[1].lower()
+    tmp_path = out_path + ".tmp"
+    if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff"):
+        from PIL import Image, ImageOps
+        with Image.open(p) as src:
+            img = ImageOps.exif_transpose(src)
+            if img is src:
+                img = src.copy()
+            img.thumbnail((_THUMB_MAX_PIXELS, _THUMB_MAX_PIXELS), Image.Resampling.LANCZOS)
+            # 透明图合成到深色底，避免 convert("RGB") 后 alpha 变黑
+            if img.mode in ("RGBA", "LA", "P"):
+                img = img.convert("RGBA")
+                bg = Image.new("RGBA", img.size, (0, 0, 0, 255))
+                bg.alpha_composite(img)
+                img = bg
+            img.convert("RGB").save(tmp_path, "JPEG", quality=_THUMB_QUALITY)
+    elif ext in (".mp4", ".webm", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".mpeg", ".mpg", ".3gp"):
+        import cv2
+        cap = cv2.VideoCapture(p)
+        try:
+            ok, frame = cap.read()
+        finally:
+            cap.release()
+        if not ok or frame is None:
+            raise ValueError("video has no readable frame")
+        h, w = frame.shape[:2]
+        if max(w, h) > _THUMB_MAX_PIXELS:
+            scale = _THUMB_MAX_PIXELS / max(w, h)
+            frame = cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        cv2.imwrite(tmp_path, frame, [cv2.IMWRITE_JPEG_QUALITY, _THUMB_QUALITY])
+    else:
+        raise ValueError("unsupported media type for thumbnail")
+    os.replace(tmp_path, out_path)
+
+@app.get("/api/thumb")
+def get_thumb(path: str, request: Request):
+    """按需生成并缓存缩略图（图片 resize / 视频首帧）。
+
+    图片卡片此前直接加载几 MB 的原图，且 19 万+ 文件几乎都没有缩略图，
+    首屏 60 张并发拉原图导致加载慢。此端点按路径哈希生成 480px 缩略图并
+    落盘（DATA_ROOT/.thumbs），浏览器端 immutable 长缓存：生成一次，之后秒开。
+    生成失败（音频 / 损坏文件）返回 404，前端自动回退原图。
+    """
+    p = _validate_file_path(_decode_b64_path(path))
+    key = hashlib.sha1(os.path.normcase(os.path.abspath(p)).encode("utf-8")).hexdigest()
+    thumb_dir = os.path.join(DATA_ROOT, ".thumbs")
+    os.makedirs(thumb_dir, exist_ok=True)
+    out_path = os.path.join(thumb_dir, key + ".jpg")
+    if not os.path.isfile(out_path):
+        try:
+            _ensure_thumbnail(p, out_path)
+        except Exception:
+            raise HTTPException(status_code=404, detail="thumbnail not available")
+    return FileResponse(
+        out_path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 def _file_range_iter(f, start, end, chunk=_RANGE_CHUNK_SIZE):
     try:
@@ -827,6 +1107,20 @@ def open_file(path: str):
     return {"ok": True}
 
 
+
+# SPA 入口 HTML 禁止强缓存：否则重建后浏览器可能继续引用旧的 assets 哈希，
+# 表现为「改了代码但页面没变化」（浏览器启发式缓存不会主动回源）。
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
+def _serve_index(index_path: str) -> FileResponse:
+    return FileResponse(index_path, headers=_NO_CACHE_HEADERS)
+
+
 # 前端构建产物托管（简化部署：一个进程同时服务前端与后端）
 FRONTEND_DIST = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend", "dist"))
 if os.path.isdir(FRONTEND_DIST):
@@ -857,7 +1151,7 @@ if os.path.isdir(FRONTEND_DIST):
         except Exception:
             pass
         index_path = os.path.join(FRONTEND_DIST, "index.html")
-        return FileResponse(index_path)
+        return _serve_index(index_path)
 
     # SPA 路由回退定义放在 /api 路由之后，避免截获 /api/* 请求
     
@@ -922,6 +1216,36 @@ class BulkBlacklistOp(BaseModel):
 @app.post("/api/files/bulk/blacklist")
 def bulk_blacklist(payload: BulkBlacklistOp):
     return _bulk_blacklist(payload.file_ids)
+
+
+class BulkChangeModelOp(BaseModel):
+    file_ids: List[str]
+    new_model_id: Optional[str] = None
+    model_id: Optional[str] = None
+    model_ids: Optional[List[str]] = None
+    old_model_id: Optional[str] = None
+    move_files: bool = True
+
+
+@app.post("/api/files/bulk/models")
+@app.post("/api/files/bulk/model")
+@app.post("/api/files/bulk/change_model")
+@app.post("/api/files/bulk/set_models")
+@app.post("/api/files/bulk/assign_models")
+def bulk_change_model(payload: BulkChangeModelOp):
+    # 兼容多种调用写法：new_model_id / model_id / model_ids[0]，前端默认传 new_model_id
+    new_model_id = payload.new_model_id or payload.model_id
+    if not new_model_id and payload.model_ids:
+        new_model_id = payload.model_ids[0]
+    if not new_model_id:
+        raise HTTPException(status_code=400, detail="new model id required")
+    new_model_ids = payload.model_ids or ([new_model_id] if new_model_id else [])
+    return _bulk_change_model(
+        payload.file_ids,
+        new_model_ids,
+        old_model_id=payload.old_model_id,
+        move_files=payload.move_files,
+    )
 if os.path.isdir(FRONTEND_DIST):
     @app.get("/{full_path:path}")
     def spa_fallback(full_path: str):
@@ -932,4 +1256,4 @@ if os.path.isdir(FRONTEND_DIST):
         if file_path:
             return FileResponse(file_path)
         index_path = os.path.join(FRONTEND_DIST, "index.html")
-        return FileResponse(index_path)
+        return _serve_index(index_path)

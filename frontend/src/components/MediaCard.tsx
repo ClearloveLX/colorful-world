@@ -1,8 +1,9 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { MediaItem } from '../types'
 import { likeMedia, dislikeMedia } from '../api'
-import { formatDurationZh, formatFileSize, isAudioMedia, isVideoFile, mediaKindOf } from '../utils/format'
-
+import { coverUrl, formatDurationZh, formatFileSize, isAudioMedia, isVideoFile, mediaKindOf } from '../utils/format'
+import { rafThrottle, tiltFromPointer } from '../utils/motion'
+import { useEffectsEnabled } from '../utils/effects'
 type Props = {
   item: MediaItem
   index: number
@@ -17,12 +18,18 @@ type Props = {
   onSelectToggle?: (id: string) => void
 }
 
+/** 全局唯一：同时只允许一张卡片做悬停预览 */
+let activePreview: HTMLVideoElement | null = null
+const PREVIEW_DELAY = 420
+const PREVIEW_MAX_MS = 12000
+
 function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, onTagClick, onModelClick, selectable, selected, onSelectToggle }: Props) {
   const mediaKind = mediaKindOf(item.file_type, item.media_kind)
   const isVideo = mediaKind === 'video' || (mediaKind === 'unknown' && isVideoFile(item.file_type))
   const isAudio = isAudioMedia(item.file_type, item.media_kind)
   const hasPlayback = isVideo || isAudio
-  const cover = item.thumbnail_path || item.file_path
+  /** 封面：优先库内缩略图；缺失时走 /api/thumb 按需生成（磁盘+浏览器双缓存），避免直接拉原图 */
+  const cover = useMemo(() => coverUrl(item), [item])
   const cardRef = useRef<HTMLDivElement | null>(null)
   const [ripple, setRipple] = useState<{x:number;y:number;key:number}|null>(null)
   const [imgLoaded, setImgLoaded] = useState(false)
@@ -44,6 +51,172 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
   const heatAnimRef = useRef<number | null>(null)
   const [heatBumpKey, setHeatBumpKey] = useState<number | null>(null)
   const busy = liking || disliking
+
+  /** ── 3D 倾斜 / 光斑（仅鼠标设备；只在封面上生效，信息区保持静止）── */
+  /** 特效总开关（命令栏可切换）+ pointerType 二次过滤触屏 */
+  const effects = useEffectsEnabled()
+  const motionOk = effects
+  const coverRef = useRef<HTMLDivElement | null>(null)
+  const previewTimerRef = useRef<number | null>(null)
+  const previewStopRef = useRef<number | null>(null)
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null)
+  const previewBrokenRef = useRef<boolean>(false)
+  const [previewing, setPreviewing] = useState(false)
+
+  /**
+   * 封面在「未变换」坐标系下的矩形（用 offset* 推导，不受 transform 影响）。
+   * 关键：外层 .card 永远不做 transform —— 命中区域恒定，既不会出现
+   * 「指针→倾斜→矩形变化→倾斜」的正反馈抖动，也不会让按钮从光标下溜走；
+   * 倾斜只作用在内层 .card-tilt 上，且只在封面区域内生效。
+   */
+  const coverZoneRef = useRef<{ left: number; top: number; width: number; height: number; sy: number } | null>(null)
+  const measureCoverZone = useCallback(() => {
+    const card = cardRef.current
+    const cover = coverRef.current
+    if (!card || !cover) return null
+    const r = card.getBoundingClientRect()
+    return {
+      left: r.left + cover.offsetLeft,
+      top: r.top + cover.offsetTop,
+      width: cover.offsetWidth,
+      height: cover.offsetHeight,
+      sy: window.scrollY,
+    }
+  }, [])
+  const getCoverZone = useCallback(() => {
+    const cached = coverZoneRef.current
+    if (cached && cached.sy === window.scrollY) return cached
+    const next = measureCoverZone()
+    coverZoneRef.current = next
+    return next
+  }, [measureCoverZone])
+  // 封面高度会随图片加载/比例确定而变化，缓存作废重测
+  useEffect(() => { coverZoneRef.current = null }, [imgLoaded])
+
+  const tiltWrite = useMemo(() => rafThrottle((
+    x: number,
+    y: number,
+    zone: { left: number; top: number; width: number; height: number },
+  ) => {
+    const el = cardRef.current
+    if (!el) return
+    const t = tiltFromPointer(x, y, zone)
+    el.style.setProperty('--tilt-rx', `${t.rx}deg`)
+    el.style.setProperty('--tilt-ry', `${t.ry}deg`)
+    el.style.setProperty('--glare-x', `${t.mx}%`)
+    el.style.setProperty('--glare-y', `${t.my}%`)
+  }), [])
+  const resetTilt = useCallback(() => {
+    tiltWrite.cancel()
+    const el = cardRef.current
+    if (!el) return
+    el.classList.remove('tilting')
+    el.style.setProperty('--tilt-rx', '0deg')
+    el.style.setProperty('--tilt-ry', '0deg')
+    el.style.setProperty('--glare-x', '50%')
+    el.style.setProperty('--glare-y', '50%')
+  }, [tiltWrite])
+  const entryTimerRef = useRef<number | null>(null)
+  const entryPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
+  const cancelEntryTilt = useCallback(() => {
+    if (entryTimerRef.current) { window.clearTimeout(entryTimerRef.current); entryTimerRef.current = null }
+  }, [])
+  const onCardPointerMove = useCallback((e: React.PointerEvent) => {
+    if (!motionOk || selectable || e.pointerType !== 'mouse') return
+    const el = cardRef.current
+    const zone = getCoverZone()
+    if (!el || !zone) return
+    const inCover = e.clientX >= zone.left - 10 && e.clientX <= zone.left + zone.width + 10
+      && e.clientY >= zone.top - 10 && e.clientY <= zone.top + zone.height + 28
+    if (!inCover) {
+      // 信息区（按钮 / 标签）：**冻结**当前角度与位移，而不是回正。
+      // 特效保留（卡片仍是倾斜上浮的），但几何不再随指针变化 → 点击目标纹丝不动。
+      tiltWrite.cancel()
+      return
+    }
+    cancelEntryTilt()
+    if (!el.classList.contains('tilting')) el.classList.add('tilting')
+    tiltWrite(e.clientX, e.clientY, zone)
+  }, [motionOk, selectable, getCoverZone, resetTilt, tiltWrite, cancelEntryTilt])
+  /**
+   * 直接从信息区（按钮/标签）进入卡片时，延迟 180ms 再给一个温和的入场角度并冻结：
+   * - 快速进入即点击时还没倾斜 → 点击目标零位移；
+   * - 停留浏览时才出现立体感，且只写一次、之后不再更新 → 按钮不会漂移。
+   */
+  const onCardPointerEnter = useCallback((e: React.PointerEvent) => {
+    if (!motionOk || selectable || e.pointerType !== 'mouse') return
+    entryPosRef.current = { x: e.clientX, y: e.clientY }
+    cancelEntryTilt()
+    entryTimerRef.current = window.setTimeout(() => {
+      entryTimerRef.current = null
+      const el = cardRef.current
+      const zone = getCoverZone()
+      if (!el || !zone || el.classList.contains('tilting')) return
+      const { x, y } = entryPosRef.current
+      const inCover = x >= zone.left - 10 && x <= zone.left + zone.width + 10
+        && y >= zone.top - 10 && y <= zone.top + zone.height + 28
+      if (inCover) return
+      const card = el.getBoundingClientRect()
+      const t = tiltFromPointer(x, y, card, 8)
+      el.classList.add('tilting')
+      el.style.setProperty('--tilt-rx', `${t.rx}deg`)
+      el.style.setProperty('--tilt-ry', `${t.ry}deg`)
+      el.style.setProperty('--glare-x', `${t.mx}%`)
+      el.style.setProperty('--glare-y', `${t.my}%`)
+    }, 180)
+  }, [motionOk, selectable, getCoverZone, cancelEntryTilt, tiltWrite])
+
+  const onCardPointerLeave = useCallback(() => {
+    cancelEntryTilt()
+    coverZoneRef.current = null
+    resetTilt()
+    if (previewTimerRef.current) { window.clearTimeout(previewTimerRef.current); previewTimerRef.current = null }
+    setPreviewing(false)
+  }, [resetTilt, cancelEntryTilt])
+  useEffect(() => () => {
+    tiltWrite.cancel()
+    if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current)
+    if (previewStopRef.current) window.clearTimeout(previewStopRef.current)
+    if (entryTimerRef.current) window.clearTimeout(entryTimerRef.current)
+  }, [tiltWrite])
+
+  /** ── 视频悬停预览：延迟起播、静音、全局互斥（只在封面上触发）── */
+  const schedulePreview = useCallback(() => {
+    if (!motionOk || !isVideo || selectable || previewBrokenRef.current) return
+    if (!item.file_path) return
+    if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current)
+    previewTimerRef.current = window.setTimeout(() => {
+      previewTimerRef.current = null
+      setPreviewing(true)
+    }, PREVIEW_DELAY)
+  }, [motionOk, isVideo, selectable, item.file_path])
+  const onCoverPointerEnter = useCallback((e: React.PointerEvent) => {
+    if (e.pointerType !== 'mouse') return
+    schedulePreview()
+  }, [schedulePreview])
+  const onCoverPointerLeave = useCallback(() => {
+    if (previewTimerRef.current) { window.clearTimeout(previewTimerRef.current); previewTimerRef.current = null }
+    setPreviewing(false)
+  }, [])
+
+  useEffect(() => {
+    if (!previewing) return
+    const v = previewVideoRef.current
+    if (!v) return
+    if (activePreview && activePreview !== v) {
+      try { activePreview.pause() } catch {}
+    }
+    activePreview = v
+    v.play().catch(() => setPreviewing(false))
+    if (previewStopRef.current) window.clearTimeout(previewStopRef.current)
+    previewStopRef.current = window.setTimeout(() => setPreviewing(false), PREVIEW_MAX_MS)
+    return () => {
+      try { v.pause() } catch {}
+      if (activePreview === v) activePreview = null
+      if (previewStopRef.current) { window.clearTimeout(previewStopRef.current); previewStopRef.current = null }
+    }
+  }, [previewing])
+
   const aspect = useMemo(() => {
     const w = item.image_width || 0
     const h = item.image_height || 0
@@ -57,11 +230,10 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
       onSelectToggle && onSelectToggle(item.id)
       return
     }
-    const el = cardRef.current
-    if (!el) { onOpen(index); return }
-    const r = el.getBoundingClientRect()
-    const x = e.clientX - r.left
-    const y = e.clientY - r.top
+    const zone = getCoverZone()
+    if (!zone) { onOpen(index); return }
+    const x = e.clientX - zone.left
+    const y = e.clientY - zone.top
     const key = Date.now()
     setRipple({ x, y, key })
     setTimeout(() => setRipple(null), 600)
@@ -210,8 +382,24 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
     }
   }, [heat])
   return (
-    <div className={`card${selected ? ' card-selected' : ''}${highlighted ? ' highlight-pulse' : ''}`} ref={cardRef} data-media-id={item.id}>
-      <div className={`card-cover${imgLoaded ? ' loaded' : ''}`} onClick={onClick} onDoubleClick={onDoubleClick} style={{ aspectRatio: aspect }}>
+    <div
+      className={`card${selected ? ' card-selected' : ''}${highlighted ? ' highlight-pulse' : ''}`}
+      ref={cardRef}
+      data-media-id={item.id}
+      onPointerMove={onCardPointerMove}
+      onPointerEnter={onCardPointerEnter}
+      onPointerLeave={onCardPointerLeave}
+    >
+      <div className="card-tilt">
+      <div
+        ref={coverRef}
+        className={`card-cover${imgLoaded ? ' loaded' : ''}${previewing ? ' previewing' : ''}`}
+        onClick={onClick}
+        onDoubleClick={onDoubleClick}
+        onPointerEnter={onCoverPointerEnter}
+        onPointerLeave={onCoverPointerLeave}
+        style={{ aspectRatio: aspect }}
+      >
         {selectable && (
           <label className="card-select-toggle" onClick={(e) => { e.stopPropagation() }}>
             <input
@@ -234,11 +422,13 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
             <span>定位</span>
           </button>
         )}
-        {(!imgLoaded || imgFailed) && <div className="img-placeholder" />}
+        {(!imgLoaded || imgFailed) && (
+          <div className="img-placeholder" style={{ ['--ph-img' as string]: `url("${cover}")` }} />
+        )}
         <img
           src={imgSrc}
           alt={item.title}
-          loading="lazy"
+          loading={inView ? 'eager' : 'lazy'}
           decoding="async"
           className={imgLoaded && inView ? 'img-loaded img-fade' : 'img-loading'}
           style={{ height: aspect ? '100%' as const : 'auto' }}
@@ -253,7 +443,41 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
           }}
         />
 
+        {previewing && (
+          <video
+            ref={previewVideoRef}
+            className="card-preview-video"
+            src={item.file_path}
+            muted
+            playsInline
+            preload="metadata"
+            onLoadedMetadata={e => {
+              const v = e.currentTarget
+              const d = v.duration
+              if (isFinite(d) && d > 1) {
+                try { v.currentTime = Math.min(d * 0.18, 12) } catch {}
+              }
+            }}
+            onError={() => { previewBrokenRef.current = true; setPreviewing(false) }}
+            onEnded={() => setPreviewing(false)}
+          />
+        )}
+
+        {previewing && (
+          <span className="card-preview-badge">
+            <span className="dot" aria-hidden />
+            预览中
+          </span>
+        )}
+
+        {isAudio && !isVideo && (
+          <span className="audio-eq" aria-hidden>
+            <i /><i /><i /><i /><i />
+          </span>
+        )}
+
         {ripple && <span className="ripple" style={{ left: ripple.x, top: ripple.y, width: 120, height: 120 }} />}
+        <span className="card-glare" aria-hidden />
         {isVideo && (
           <div className="video-corner">
             <span className="video-corner-icon">
@@ -274,7 +498,7 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
             </span>
           </div>
         )}
-        {hasPlayback && (
+        {hasPlayback && !previewing && (
           <div className="play-badge"><div className="dot">{isAudio && !isVideo ? '♫' : '▶'}</div></div>
         )}
         {hasPlayback && typeof item.duration_ms === 'number' && item.duration_ms > 0 && (
@@ -379,6 +603,7 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
             ))}
           </div>
         )}
+      </div>
       </div>
     </div>
   )

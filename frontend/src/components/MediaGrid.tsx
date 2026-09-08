@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { fetchMedia, fetchFilePosition, bulkAddTags, bulkRemoveTags, bulkUpdateHeat, bulkBlacklist, bulkSetMediaKind, fetchTags, openInSystem } from '../api'
-import type { MediaItem, MediaKind } from '../types'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { fetchMedia, fetchFilePosition, bulkAddTags, bulkRemoveTags, bulkUpdateHeat, bulkBlacklist, bulkSetMediaKind, bulkChangeModel, fetchTags, openInSystem } from '../api'
+import type { MediaItem, MediaKind, Model } from '../types'
 import MediaCard from './MediaCard'
 import Lightbox from './Lightbox'
+import LightboxFilmstrip from './LightboxFilmstrip'
+import ZoomableImage from './ZoomableImage'
 import VideoPlayer from './VideoPlayer'
+import AudioPlayer from './AudioPlayer'
 import TagPicker from './TagPicker'
 import TypePicker from './TypePicker'
+import ModelPicker from './ModelPicker'
 import BulkBar from './BulkBar'
 import { scrollWindowToTop } from '../utils/scrollToTop'
-import { MEDIA_KIND_LABELS, formatDurationZh, formatFileSize, isVideoFile, mediaKindOf, stripMediaExtension } from '../utils/format'
+import { MEDIA_KIND_LABELS, coverUrl, formatDurationZh, formatFileSize, isVideoFile, mediaKindOf, stripMediaExtension } from '../utils/format'
 
 type Props = {
   modelIds: string[]
@@ -29,10 +33,30 @@ type Props = {
   onLocateRequestClear?: () => void
   onTagClick?: (id: string) => void
   onModelClick?: (id: string) => void
+  /** 把已加载数量 / 是否还有更多上报给顶部命令栏 */
+  onStatsChange?: (stats: { loaded: number; hasMore: boolean; loading: boolean }) => void
 }
 
-export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, nameSearch = '', mediaKind, cardWidthTarget = 300, locateRequest, onLocateRequest, onLocateRequestClear, onTagClick, onModelClick }: Props) {
+const MASONRY_GAP = 18
+const CARD_META_BLOCK = 88
+
+/** 估算单张卡片在瀑布流中的占位高度（列布局与裁剪补偿共用同一套算法） */
+const getEstimatedCardHeight = (item: MediaItem, colWidth: number): number => {
+  const iw = Number(item.image_width || item.video_width || 0)
+  const ih = Number(item.image_height || item.video_height || 0)
+  const ratio = iw > 0 && ih > 0 ? ih / iw : 3 / 4
+  return colWidth * ratio + CARD_META_BLOCK + MASONRY_GAP
+}
+
+export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, nameSearch = '', mediaKind, cardWidthTarget = 300, locateRequest, onLocateRequest, onLocateRequestClear, onTagClick, onModelClick, onStatsChange }: Props) {
   const PAGE_SIZE = 60
+  /** 搜索词防抖：输入过程中不逐字触发整页重载，250ms 静默后才真正请求 */
+  const [searchTerm, setSearchTerm] = useState(nameSearch)
+  useEffect(() => {
+    if (searchTerm === nameSearch) return
+    const t = window.setTimeout(() => setSearchTerm(nameSearch), 250)
+    return () => window.clearTimeout(t)
+  }, [nameSearch, searchTerm])
   const [items, setItems] = useState<MediaItem[]>([])
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
@@ -49,6 +73,48 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   const cursorRef = useRef<string | null>(null)
   const [reloadHint, setReloadHint] = useState(false)
   const initialLoadedRef = useRef<boolean>(false)
+  /** 骨架屏状态：flow=占位（无数据时占满瀑布流）→ overlay=数据到达后叠在卡片上淡出 → hidden=已淡出 */
+  const [skeletonMode, setSkeletonMode] = useState<'flow' | 'overlay' | 'hidden'>('flow')
+  const skeletonTimerRef = useRef<number | null>(null)
+  /** 顶部品牌蓝进度线：active=加载中（流动扫描）→ done=完成收满后淡出 */
+  const [loadBar, setLoadBar] = useState<'idle' | 'active' | 'done'>('idle')
+  const loadBarTimerRef = useRef<number | null>(null)
+  const prevLoadingRef = useRef(false)
+  useEffect(() => {
+    if (loading && !prevLoadingRef.current) {
+      if (loadBarTimerRef.current) {
+        window.clearTimeout(loadBarTimerRef.current)
+        loadBarTimerRef.current = null
+      }
+      setLoadBar('active')
+    } else if (!loading && prevLoadingRef.current) {
+      setLoadBar('done')
+      if (loadBarTimerRef.current) window.clearTimeout(loadBarTimerRef.current)
+      loadBarTimerRef.current = window.setTimeout(() => {
+        setLoadBar('idle')
+        loadBarTimerRef.current = null
+      }, 650)
+    }
+    prevLoadingRef.current = loading
+  }, [loading])
+  const hideSkeleton = useCallback(() => {
+    if (skeletonTimerRef.current) {
+      window.clearTimeout(skeletonTimerRef.current)
+      skeletonTimerRef.current = null
+    }
+    setSkeletonMode('hidden')
+  }, [])
+  const fadeSkeletonOut = useCallback(() => {
+    if (skeletonTimerRef.current) {
+      window.clearTimeout(skeletonTimerRef.current)
+    }
+    // 仅在骨架屏仍可见时切换到 overlay 淡出；已隐藏（如普通翻页追加）则不打扰
+    setSkeletonMode(prev => (prev === 'hidden' ? prev : 'overlay'))
+    skeletonTimerRef.current = window.setTimeout(() => {
+      setSkeletonMode('hidden')
+      skeletonTimerRef.current = null
+    }, 700)
+  }, [])
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
   const gridRef = useRef<HTMLDivElement | null>(null)
   const [colCount, setColCount] = useState<number>(4)
@@ -59,10 +125,16 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   const MAX_ITEMS = 600
   /** item id → 所在页码，裁剪时用于推算最早页 */
   const pageOfRef = useRef<Map<string, number>>(new Map())
+  /** 每列已被裁剪掉的累计高度：裁剪后继续用它作为列布局的虚拟基线，避免剩余卡片换列 */
+  const colBaseHeightsRef = useRef<number[]>([])
+  /** 裁剪后的滚动补偿任务：以视口内保留卡片为锚点，把页面位置还原到裁剪前 */
+  const pendingTrimScrollRef = useRef<{ anchorId: string | null; anchorTop: number; fallbackBeforeHeight: number } | null>(null)
+  const trimScrollRafRef = useRef<number | null>(null)
   const [selectMode, setSelectMode] = useState<boolean>(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [pickerOpen, setPickerOpen] = useState<{ type:'add'|'remove'|null }>({ type: null })
   const [typePickerOpen, setTypePickerOpen] = useState(false)
+  const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [tagMeta, setTagMeta] = useState<Map<string, { name: string; category_name?: string | null }>>(new Map())
   const [refreshKey, setRefreshKey] = useState(0)
   const [heatBusy, setHeatBusy] = useState<boolean>(false)
@@ -96,6 +168,10 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   const [showPrevPageBtn, setShowPrevPageBtn] = useState(false)
   const manualLoadMore = selectMode && order === 'random' && randomMode === 'true_random' && trueRandomCacheEnabled
   const handleOpen = useCallback((idx: number) => setSelectedIndex(idx), [])
+  /** 顶部命令栏统计：已加载数量 / 是否还有更多 */
+  useEffect(() => {
+    onStatsChange?.({ loaded: items.length, hasMore, loading })
+  }, [items.length, hasMore, loading, onStatsChange])
   const handleOpenSystem = useCallback((path: string) => { void openInSystem(path) }, [])
   const handleLocate = useCallback((id: string) => { onLocateRequest?.(id) }, [onLocateRequest])
   const handleSelectToggle = useCallback((id: string) => {
@@ -142,6 +218,19 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         window.clearTimeout(toastTimerRef.current)
         toastTimerRef.current = null
       }
+      if (skeletonTimerRef.current) {
+        window.clearTimeout(skeletonTimerRef.current)
+        skeletonTimerRef.current = null
+      }
+      if (loadBarTimerRef.current) {
+        window.clearTimeout(loadBarTimerRef.current)
+        loadBarTimerRef.current = null
+      }
+      if (trimScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(trimScrollRafRef.current)
+        trimScrollRafRef.current = null
+      }
+      pendingTrimScrollRef.current = null
     }
   }, [])
   useEffect(() => {
@@ -167,11 +256,22 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
     cursorRef.current = null
     earliestPageRef.current = 1
     pageOfRef.current.clear()
+    colBaseHeightsRef.current = []
+    pendingTrimScrollRef.current = null
     setShowPrevPageBtn(false)
     if (retryTimerRef.current) {
       window.clearTimeout(retryTimerRef.current)
       retryTimerRef.current = null
     }
+    if (trimScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(trimScrollRafRef.current)
+      trimScrollRafRef.current = null
+    }
+    if (skeletonTimerRef.current) {
+      window.clearTimeout(skeletonTimerRef.current)
+      skeletonTimerRef.current = null
+    }
+    setSkeletonMode('flow')
     initialLoadedRef.current = false
   }
   const triggerRefresh = () => {
@@ -182,7 +282,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   const loadPreviousPage = async () => {
     const prevPage = earliestPageRef.current - 1
     if (prevPage < 1 || loadingRef.current) return
-    const sName = nameSearch.trim().toLowerCase()
+    const sName = searchTerm.trim().toLowerCase()
     const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
     setLoading(true)
     loadingRef.current = true
@@ -198,13 +298,20 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         max_heat: maxHeat,
         order,
         seed: order === 'random' ? seed : undefined,
-        name: nameSearch,
+        name: searchTerm,
         media_kind: mediaKind,
         edit_mode: selectMode,
         true_random: order === 'random' && randomMode === 'true_random',
       })
       fetchedKeysRef.current.add(`${prevPage}|${filterSig}`)
       res.items.forEach(it => pageOfRef.current.set(it.id, prevPage))
+      // 向前补页后，之前为裁剪保留的虚拟列基线不再适用，重置后按当前完整列表重新排布
+      colBaseHeightsRef.current = []
+      pendingTrimScrollRef.current = null
+      if (trimScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(trimScrollRafRef.current)
+        trimScrollRafRef.current = null
+      }
       setItems(prev => {
         const seen = new Set(prev.map(i => i.id))
         const newItems = res.items.filter(it => !seen.has(it.id))
@@ -264,6 +371,37 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
       showToast('批量删除失败，请稍后重试')
     }
   }
+  const applyBulkModel = async (model: Model) => {
+    const ids = Array.from(selectedIds)
+    if (ids.length === 0 || !model?.id) {
+      setModelPickerOpen(false)
+      return
+    }
+    // 如果当前正按单个模特筛选，自动作为“旧模特”传给后端，避免误改其他模特的文件
+    const oldModelId = modelIds.length === 1 ? modelIds[0] : undefined
+    try {
+      const r = await bulkChangeModel(ids, model.id, { oldModelId, moveFiles: true })
+      const msg = `已将 ${r.updated} 个文件更改为${model.name}`
+        + (r.moved > 0 ? `，移动 ${r.moved} 个文件` : '')
+        + (r.skipped > 0 ? `，跳过 ${r.skipped} 个` : '')
+        + (r.errors > 0 ? `，失败 ${r.errors} 个` : '')
+      showToast(msg)
+      // 通知侧边栏刷新模特计数
+      window.dispatchEvent(new Event('cw:models-changed'))
+      if (modelIds.length === 1 && onModelClick) {
+        // 从旧模特筛选切到新模特，让文件直接显示在新模特这边
+        onModelClick(model.id)
+      } else {
+        // 文件已物理移动到新模特文件夹，刷新列表以加载新路径并清理旧筛选结果
+        triggerRefresh()
+      }
+    } catch {
+      showToast('批量更改模特失败')
+    } finally {
+      setModelPickerOpen(false)
+    }
+  }
+
   useEffect(() => {
     if (!selectMode) return
     resetToFirstPage()
@@ -271,7 +409,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   // 筛选条件或排序方式变化时，清空编辑模式下已选中的卡片
   useEffect(() => {
     setSelectedIds(new Set())
-  }, [modelIds, tagIds, excludeTagIds, strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, nameSearch, mediaKind])
+  }, [modelIds, tagIds, excludeTagIds, strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, searchTerm, mediaKind])
   useEffect(() => {
     if (!selectMode) return
     const onKey = (e: KeyboardEvent) => {
@@ -458,6 +596,8 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
       const cols = Math.max(1, ideal)
       const cw = Math.floor((w - GAP * (cols - 1)) / cols)
       const bounded = Math.max(MIN_COL, cw)
+      // 列数/列宽变化后，裁剪累积的虚拟列基线不再对应原布局，重新开始排布
+      colBaseHeightsRef.current = Array(cols).fill(0)
       setColCount(cols)
       setColWidth(bounded)
     })
@@ -468,38 +608,51 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   const columns = useMemo(() => {
     const cc = Math.max(1, colCount)
     const cols: Array<Array<{ item: MediaItem; idx: number }>> = Array.from({ length: cc }, () => [])
-    const heights = Array.from({ length: cc }, () => 0)
+    const baseHeights = colBaseHeightsRef.current
+    const heights = Array.from({ length: cc }, (_, c) => (baseHeights[c] || 0) as number)
     const w = colWidth || 300
-    const gap = 18
-    const base = 88
     for (let i = 0; i < items.length; i++) {
       const it = items[i]
-      const iw = Number(it.image_width || it.video_width || 0)
-      const ih = Number(it.image_height || it.video_height || 0)
-      const ratio = iw > 0 && ih > 0 ? ih / iw : 3 / 4
-      const coverH = w * ratio
       let minCol = 0
       for (let c = 1; c < cc; c++) { if (heights[c] < heights[minCol]) minCol = c }
       cols[minCol].push({ item: it, idx: i })
-      heights[minCol] += coverH + base + gap
+      heights[minCol] += getEstimatedCardHeight(it, w)
     }
     return cols
   }, [items, colCount, colWidth])
 
+  /** 骨架屏列布局（与真实卡片共用列宽，保证占位→实物切换时视觉连贯） */
+  const skeletonCols = useMemo(() => {
+    const ratios = [0.67, 1.0, 1.33, 0.75, 1.5, 0.56, 1.2, 0.8, 2.0, 1.0, 0.7, 1.25, 0.55, 1.1, 1.6, 0.85, 1.4, 0.62, 1.8, 0.9, 1.15, 0.72, 1.55, 0.95]
+    const skeletons = Array.from({ length: 24 }, (_, i) => ({ id: `sk-${i}`, i, h: Math.round(280 * ratios[i]) }))
+    const cc = Math.max(1, colCount)
+    const skCols: Array<Array<{ id: string; i: number; h: number }>> = Array.from({ length: cc }, () => [])
+    const skHeights = Array.from({ length: cc }, () => 0)
+    const gap = 18
+    const base = 53
+    for (const sk of skeletons) {
+      let minCol = 0
+      for (let c = 1; c < cc; c++) { if (skHeights[c] < skHeights[minCol]) minCol = c }
+      skCols[minCol].push(sk)
+      skHeights[minCol] += sk.h + base + gap
+    }
+    return skCols
+  }, [colCount])
+
   useEffect(() => {
     if (locateRequest) {
       // 定位进行中 — 由 locate effect 管理页码跳转，此处只更新 filterKey
-      const sName = nameSearch.trim().toLowerCase()
+      const sName = searchTerm.trim().toLowerCase()
       filterKeyRef.current = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
       return
     }
     resetToFirstPage(true)
     setReloadHint(true)
-    const sName = nameSearch.trim().toLowerCase()
+    const sName = searchTerm.trim().toLowerCase()
     filterKeyRef.current = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
     const t = setTimeout(() => setReloadHint(false), 1200)
     return () => clearTimeout(t)
-  }, [modelIds.join(','), tagIds.join(','), excludeTagIds.join(','), strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, nameSearch, mediaKind, seed, refreshKey])
+  }, [modelIds.join(','), tagIds.join(','), excludeTagIds.join(','), strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, searchTerm, mediaKind, seed, refreshKey])
 
   // 定位请求 effect — 加载目标页，前后页按需加载
   useEffect(() => {
@@ -508,7 +661,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
     if (locateFileIdRef.current === fileId && locateProcessingRef.current) return // 已在处理中
     locateFileIdRef.current = fileId
     locateProcessingRef.current = true
-    const sName = nameSearch.trim().toLowerCase()
+    const sName = searchTerm.trim().toLowerCase()
     const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
     ;(async () => {
       try {
@@ -520,7 +673,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           strict,
           min_heat: minHeat,
           max_heat: maxHeat,
-          name: nameSearch,
+          name: searchTerm,
           media_kind: mediaKind,
           page_size: PAGE_SIZE,
         })
@@ -545,7 +698,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           max_heat: maxHeat,
           order,
           seed: order === 'random' ? seed : undefined,
-          name: nameSearch,
+          name: searchTerm,
           media_kind: mediaKind,
           edit_mode: selectMode,
           true_random: order === 'random' && randomMode === 'true_random',
@@ -563,6 +716,12 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         fetchedKeysRef.current.clear()
         retryCountsRef.current.clear()
         pageOfRef.current.clear()
+        colBaseHeightsRef.current = []
+        pendingTrimScrollRef.current = null
+        if (trimScrollRafRef.current !== null) {
+          window.cancelAnimationFrame(trimScrollRafRef.current)
+          trimScrollRafRef.current = null
+        }
         res.items.forEach(it => pageOfRef.current.set(it.id, pos.page))
         fetchedKeysRef.current.add(`${pos.page}|${filterSig}`)
         earliestPageRef.current = pos.page
@@ -590,6 +749,8 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           retryTimerRef.current = null
         }
         initialLoadedRef.current = true
+        if (res.items.length === 0) hideSkeleton()
+        else fadeSkeletonOut()
         filterKeyRef.current = filterSig
         locateProcessingRef.current = false
         // 高亮标记交由 items 变化后的 effect 处理
@@ -606,7 +767,15 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           hasMoreRef.current = true
           loadingRef.current = false
           initialLoadedRef.current = true
+          hideSkeleton()
           fetchedKeysRef.current.clear()
+          pageOfRef.current.clear()
+          colBaseHeightsRef.current = []
+          pendingTrimScrollRef.current = null
+          if (trimScrollRafRef.current !== null) {
+            window.cancelAnimationFrame(trimScrollRafRef.current)
+            trimScrollRafRef.current = null
+          }
           filterKeyRef.current = filterSig
           showToast('该文件不在当前筛选结果中')
         }
@@ -640,13 +809,14 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   useEffect(() => {
     const run = async () => {
       if (!hasMoreRef.current || loadingRef.current || locateProcessingRef.current) return
-      const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${nameSearch.trim().toLowerCase()}|${refreshKey}`
+      const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${searchTerm.trim().toLowerCase()}|${refreshKey}`
       const key = `${page}|${filterSig}`
       if (fetchedKeysRef.current.has(key)) return
       const controller = new AbortController()
       abortControllerRef.current?.abort()
       abortControllerRef.current = controller
       setLoading(true)
+      loadingRef.current = true
       const applyPerModelLimit = (arr: MediaItem[], limitPerModel = 2, targetCount = PAGE_SIZE): MediaItem[] => {
         const counts = new Map<string, number>()
         const chosen: MediaItem[] = []
@@ -698,7 +868,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           max_heat: maxHeat,
           order,
           seed: order === 'random' ? seed : undefined,
-          name: nameSearch,
+          name: searchTerm,
           media_kind: mediaKind,
           edit_mode: selectMode,
           true_random: order === 'random' && randomMode === 'true_random',
@@ -708,7 +878,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         fetchedKeysRef.current.add(key)
         retryCountsRef.current.delete(key)
         res.items.forEach(it => pageOfRef.current.set(it.id, page))
-        const hasFilters = modelIds.length > 0 || tagIds.length > 0 || excludeTagIds.length > 0 || nameSearch.trim() !== '' || mediaKind !== 'all' || minHeat !== undefined || maxHeat !== undefined
+        const hasFilters = modelIds.length > 0 || tagIds.length > 0 || excludeTagIds.length > 0 || searchTerm.trim() !== '' || mediaKind !== 'all' || minHeat !== undefined || maxHeat !== undefined
         setItems(prev => {
           const seen = new Set(prev.map(i => i.id))
           const merged = [...prev]
@@ -726,7 +896,11 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           return merged
         })
         setHasMore(res.items.length > 0 ? res.hasMore : false)
-        if (page === 1) initialLoadedRef.current = true
+        if (page === 1) {
+          initialLoadedRef.current = true
+          if (res.items.length === 0) hideSkeleton()
+          else fadeSkeletonOut()
+        }
       } catch {
         if (filterKeyRef.current !== filterSig) return
         const nextRetryCount = (retryCountsRef.current.get(key) ?? 0) + 1
@@ -744,6 +918,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
       } finally {
         if (filterKeyRef.current === filterSig) {
           setLoading(false)
+          loadingRef.current = false
         }
       }
     }
@@ -755,13 +930,21 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         retryTimerRef.current = null
       }
     }
-  }, [page, modelIds.join(','), tagIds.join(','), excludeTagIds.join(','), strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, nameSearch, mediaKind, refreshKey, selectMode, requestRetryTick])
+  }, [page, modelIds.join(','), tagIds.join(','), excludeTagIds.join(','), strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, searchTerm, mediaKind, refreshKey, selectMode, requestRetryTick])
 
   // ── 长翻页窗口裁剪 ─────────────────────────────────────────
   // 只保留最近 MAX_ITEMS 条：从头部丢弃旧页，控制 DOM 数量与内存。
   // 已选中的 selectedIds 独立于 items 保存，不受裁剪影响；
   // 被裁掉的旧页可通过顶部「加载上一页」按钮按页码重新拉取。
-  useEffect(() => {
+  //
+  // 关键点：
+  // 1. 使用 useLayoutEffect，让「追加一页 + 裁掉一页」在浏览器绘制前一次性完成，
+  //    避免 sentinel 先被新页顶出视口、再被裁剪拉回视口，从而反复触发 IntersectionObserver 连环加载。
+  // 2. 裁剪前记录视口内一张保留卡片作为滚动锚点，裁剪后把它还原到原位置，
+  //    页面不会因为头部内容被删除而乱跳。
+  // 3. 被裁掉的内容累计到 colBaseHeightsRef，作为列布局的虚拟基线，
+  //    剩余卡片仍落在原列，避免横向重排。
+  useLayoutEffect(() => {
     if (items.length <= MAX_ITEMS) return
     // 灯箱打开 / 定位处理中 / 页面在顶部附近时不裁剪，避免打断当前操作
     if (selectedIndex !== null) return
@@ -770,13 +953,17 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
     const cut = items.length - MAX_ITEMS
     const kept = items.slice(cut)
     for (let i = 0; i < cut; i++) pageOfRef.current.delete(items[i].id)
-    const firstKept = kept[0]
-    if (firstKept) {
-      const p = pageOfRef.current.get(firstKept.id) ?? earliestPageRef.current
-      earliestPageRef.current = Math.max(1, p)
+    // 用保留卡片中实际的最小页码推算最早页（个别 id 映射缺失时回退到上次记录）
+    let minKeptPage = Number.POSITIVE_INFINITY
+    for (const it of kept) {
+      const p = pageOfRef.current.get(it.id)
+      if (p !== undefined && Number.isFinite(p) && p < minKeptPage) minKeptPage = p
     }
+    const minPage = Number.isFinite(minKeptPage)
+      ? Math.max(1, minKeptPage)
+      : Math.max(1, earliestPageRef.current)
+    earliestPageRef.current = minPage
     // 清理被裁分页的取数/重试记录，避免 Set/Map 无限增长
-    const minPage = earliestPageRef.current
     for (const k of Array.from(fetchedKeysRef.current)) {
       const p = Number(k.split('|')[0])
       if (Number.isFinite(p) && p < minPage) fetchedKeysRef.current.delete(k)
@@ -787,8 +974,65 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
     }
     prefetchedRef.current.clear()
     setShowPrevPageBtn(minPage > 1)
+
+    // 累计本次裁剪掉的各列高度，作为下次布局的虚拟基线
+    const cc = Math.max(1, colCount)
+    const oldBase = colBaseHeightsRef.current.length === cc
+      ? colBaseHeightsRef.current
+      : Array(cc).fill(0)
+    const removedByCol = columns.map(col => col.reduce<number>((sum, entry) => (
+      entry.idx < cut ? sum + getEstimatedCardHeight(entry.item, colWidth) : sum
+    ), 0))
+    colBaseHeightsRef.current = oldBase.map((h, c) => (h || 0) + (removedByCol[c] || 0))
+
+    // 记录裁剪前的滚动锚点（优先选视口中心附近的保留卡片）
+    let anchorId: string | null = null
+    let anchorTop = 0
+    let fallbackBeforeHeight = 0
+    const grid = gridRef.current
+    if (grid) {
+      fallbackBeforeHeight = grid.getBoundingClientRect().height
+      const center = window.innerHeight / 2
+      let bestDist = Number.POSITIVE_INFINITY
+      grid.querySelectorAll<HTMLElement>('[data-media-id]').forEach(el => {
+        const r = el.getBoundingClientRect()
+        if (r.bottom <= 0 || r.top >= window.innerHeight) return
+        const mid = (r.top + r.bottom) / 2
+        const dist = Math.abs(mid - center)
+        if (dist < bestDist) {
+          bestDist = dist
+          anchorId = el.dataset.mediaId || null
+          anchorTop = r.top
+        }
+      })
+    }
+    pendingTrimScrollRef.current = { anchorId, anchorTop, fallbackBeforeHeight }
+
     setItems(kept)
-  }, [items, selectedIndex])
+
+    // setItems 在 layout effect 中同步重渲染，rAF 在绘制前执行补偿，用户不会看到中间状态
+    if (trimScrollRafRef.current !== null) window.cancelAnimationFrame(trimScrollRafRef.current)
+    trimScrollRafRef.current = window.requestAnimationFrame(() => {
+      trimScrollRafRef.current = null
+      const pending = pendingTrimScrollRef.current
+      pendingTrimScrollRef.current = null
+      const el = gridRef.current
+      if (!pending || !el) return
+      let delta = 0
+      if (pending.anchorId) {
+        const anchor = el.querySelector<HTMLElement>(`[data-media-id="${pending.anchorId}"]`)
+        if (anchor) delta = anchor.getBoundingClientRect().top - pending.anchorTop
+      }
+      // 找不到锚点（极端情况下视口内没有卡片）时，回退为保持网格底部位置不变
+      if (delta === 0 && pending.fallbackBeforeHeight > 0) {
+        const afterHeight = el.getBoundingClientRect().height
+        if (afterHeight > 0) delta = afterHeight - pending.fallbackBeforeHeight
+      }
+      if (Math.abs(delta) > 0.5) {
+        window.scrollBy(0, delta)
+      }
+    })
+  }, [items, selectedIndex, columns, colWidth, colCount])
 
   useEffect(() => {
     if (manualLoadMore) return
@@ -826,14 +1070,23 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
     })
   }, [selectedIndex, items])
 
+  const lightboxItem = selectedIndex !== null ? items[selectedIndex] : undefined
+  const lightboxAmbient = lightboxItem ? coverUrl(lightboxItem) : undefined
+
   return (
     <div className="container">
+      {loadBar !== 'idle' && (
+        <div className={`load-bar ${loadBar}`} aria-hidden="true">
+          <div className="load-bar-indicator" />
+        </div>
+      )}
       {selectMode && (
         <BulkBar
           selectedCount={selectedIds.size}
           onAddTags={() => setPickerOpen({ type:'add' })}
           onRemoveTags={() => setPickerOpen({ type:'remove' })}
           onSetType={() => setTypePickerOpen(true)}
+          onChangeModel={() => setModelPickerOpen(true)}
           onIncreaseHeat={() => { void applyBulkHeat(1) }}
           onDecreaseHeat={() => { void applyBulkHeat(-1) }}
           onBlacklist={() => { void applyBulkBlacklist() }}
@@ -915,38 +1168,27 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
             ))}
           </div>
         ))}
-        {(loading || !initialLoadedRef.current) && items.length === 0 && (() => {
-          const ratios = [0.67, 1.0, 1.33, 0.75, 1.5, 0.56, 1.2, 0.8, 2.0, 1.0, 0.7, 1.25, 0.55, 1.1, 1.6, 0.85, 1.4, 0.62, 1.8, 0.9, 1.15, 0.72, 1.55, 0.95]
-          const skeletons = Array.from({ length: 24 }, (_, i) => ({
-            id: `sk-${i}`,
-            h: Math.round(280 * ratios[i]),
-          }))
-          const cc = Math.max(1, colCount)
-          const skCols: Array<Array<{ id: string; h: number }>> = Array.from({ length: cc }, () => [])
-          const skHeights = Array.from({ length: cc }, () => 0)
-          const gap = 18
-          const base = 53
-          for (const sk of skeletons) {
-            let minCol = 0
-            for (let c = 1; c < cc; c++) { if (skHeights[c] < skHeights[minCol]) minCol = c }
-            skCols[minCol].push(sk)
-            skHeights[minCol] += sk.h + base + gap
-          }
-          return skCols.map((col, ci) => (
-            <div className="col" key={`sk-col-${ci}`}>
-              {col.map(sk => (
-                <div key={sk.id} className="skeleton" style={{ '--sk-h': `${sk.h}px` } as React.CSSProperties}>
-                  <div className="sk-thumb" />
-                  <div className="sk-meta">
-                    <div className="sk-tag" />
-                    <div className="sk-tag short" />
-                    <div className="sk-tag short" />
+        {skeletonMode !== 'hidden' && (
+          <div className={`skeleton-layer${items.length > 0 ? ' overlay' : ''}`} aria-hidden="true">
+            {skeletonCols.map((col, ci) => (
+              <div className="col" key={`sk-col-${ci}`}>
+                {col.map(sk => (
+                  <div key={sk.id} className="skeleton" style={{ '--sk-h': `${sk.h}px`, '--sk-i': sk.i } as React.CSSProperties}>
+                    <div className="sk-thumb" />
+                    <div className="sk-meta">
+                      <div className="sk-title" />
+                      <div className="sk-tag-row">
+                        <div className="sk-tag" />
+                        <div className="sk-tag short" />
+                        <div className="sk-tag short" />
+                      </div>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
-          ))
-        })()}
+                ))}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
       {selectRect && (
         <div
@@ -963,6 +1205,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
       {loading && items.length > 0 && (
         <div className="loadmore-panel">
           <div className="spinner" />
+          <div className="loadmore-text">正在加载更多…</div>
         </div>
       )}
       {!loading && hasMore && items.length > 0 && manualLoadMore && (
@@ -980,14 +1223,23 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         canPrev={selectedIndex !== null && selectedIndex > 0}
         canNext={selectedIndex !== null && selectedIndex < items.length - 1}
         flipKey={selectedIndex}
+        ambientSrc={lightboxAmbient}
+        position={selectedIndex !== null ? { index: selectedIndex, total: items.length } : null}
+        filmstrip={selectedIndex !== null ? (
+          <LightboxFilmstrip items={items} index={selectedIndex} onSelect={setSelectedIndex} />
+        ) : null}
         leftAside={(() => {
           if (selectedIndex === null) return null
           const it = items[selectedIndex]
           if (!it) return null
-          const isVideo = isVideoFile(it.file_type, it.media_kind)
-          const wh = isVideo ? `${(vMeta?.w ?? it.video_width) ?? ''}×${(vMeta?.h ?? it.video_height) ?? ''}` : `${it.image_width ?? ''}×${it.image_height ?? ''}`
+          const kind = mediaKindOf(it.file_type, it.media_kind)
+          const w = kind === 'video' ? (vMeta?.w ?? it.video_width) : it.image_width
+          const h = kind === 'video' ? (vMeta?.h ?? it.video_height) : it.image_height
+          const wh = w && h ? `${w}×${h}` : null
           const sizeResolved = formatFileSize((vSize ?? it.file_size) ?? null)
-          const durZh = formatDurationZh((vMeta?.d ? vMeta.d * 1000 : it.duration_ms) ?? null)
+          const durZh = kind === 'video' || kind === 'audio'
+            ? formatDurationZh((vMeta?.d ? vMeta.d * 1000 : it.duration_ms) ?? null)
+            : null
           const fmt = (s?: string | null): string | null => {
             if (!s) return null
             const d = new Date(s)
@@ -1004,9 +1256,9 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
             <div className="lightbox-meta lightbox-left">
               <div className="lightbox-title">详情</div>
               <div className="lightbox-row"><span className="muted">类型：</span><span className="pill">{MEDIA_KIND_LABELS[mediaKindOf(it.file_type, it.media_kind)]} · {it.file_type || '未知'}</span></div>
-              <div className="lightbox-row"><span className="muted">尺寸：</span><span className="pill">{wh}</span></div>
+              {wh && <div className="lightbox-row"><span className="muted">尺寸：</span><span className="pill">{wh}</span></div>}
               {sizeResolved && <div className="lightbox-row"><span className="muted">大小：</span><span className="pill">{sizeResolved}</span></div>}
-              {isVideo && durZh && <div className="lightbox-row"><span className="muted">时长：</span><span className="pill">{durZh}</span></div>}
+              {durZh && <div className="lightbox-row"><span className="muted">时长：</span><span className="pill">{durZh}</span></div>}
               {ts && (
                 <div className="lightbox-row"><span className="muted">时间：</span><span className="pill">{ts}</span></div>
               )}
@@ -1064,20 +1316,36 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         {selectedIndex !== null && items[selectedIndex] && (
           (() => {
             const it = items[selectedIndex]
-            const isVideo = isVideoFile(it.file_type, it.media_kind)
+            const kind = mediaKindOf(it.file_type, it.media_kind)
             const src = it.file_path || ''
-            const onMeta = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+            const onVideoMeta = (e: React.SyntheticEvent<HTMLVideoElement>) => {
               const el = e.currentTarget
               const w = el.videoWidth || 0
               const h = el.videoHeight || 0
               const d = isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration) : null
               if ((w > 0 && h > 0) || (d && d > 0)) setVMeta({ w, h, d })
             }
-            return isVideo ? (
-              <VideoPlayer src={src} onLoadedMetadata={onMeta} autoplay initialVolume={0.08} />
-            ) : (
-              <img src={it.file_path} className="lightbox-img" alt={it.title} />
-            )
+            const onAudioMeta = (e: React.SyntheticEvent<HTMLAudioElement>) => {
+              const el = e.currentTarget
+              const d = isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration) : null
+              if (d) setVMeta({ w: 0, h: 0, d })
+            }
+            if (kind === 'video') {
+              return <VideoPlayer src={src} onLoadedMetadata={onVideoMeta} autoplay initialVolume={0.08} />
+            }
+            if (kind === 'audio') {
+              return (
+                <AudioPlayer
+                  src={src}
+                  poster={coverUrl(it)}
+                  title={stripMediaExtension(it.title)}
+                  autoplay
+                  initialVolume={0.08}
+                  onLoadedMetadata={onAudioMeta}
+                />
+              )
+            }
+            return <ZoomableImage src={it.file_path} alt={it.title} resetKey={it.id} />
           })()
         )}
       </Lightbox>
@@ -1085,6 +1353,11 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         open={typePickerOpen}
         onClose={() => setTypePickerOpen(false)}
         onApply={(kind) => { void applyBulkMediaKind(kind) }}
+      />
+      <ModelPicker
+        open={modelPickerOpen}
+        onClose={() => setModelPickerOpen(false)}
+        onApply={(model) => { void applyBulkModel(model) }}
       />
       <TagPicker
         open={pickerOpen.type !== null}

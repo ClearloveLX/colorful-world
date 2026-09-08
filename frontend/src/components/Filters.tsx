@@ -1,39 +1,22 @@
 import { useEffect, useMemo, useState } from 'react'
 import { fetchModels, fetchTags, recalcTagCounts } from '../api'
-import type { MediaKind, Model, Tag } from '../types'
+import type { Model, Tag } from '../types'
 import WhaleMark from './WhaleMark'
 import { toggleGroupOpen } from '../utils/toggleGroupOpen'
-import { MEDIA_KIND_LABELS } from '../utils/format'
-import { CARD_WIDTH_MAX, CARD_WIDTH_MIN, CARD_WIDTH_STEP } from '../utils/cardWidth'
 
 type Props = {
   selectedModels: string[]
   selectedTags: string[]
   excludedTags: string[]
   strict: boolean
-  minHeat?: number
-  maxHeat?: number
-  order: 'random' | 'duration' | 'duration_asc' | 'recent' | 'recent_asc' | 'heat' | 'heat_asc'
   editMode: boolean
-  randomMode: 'random' | 'true_random'
   onChange: (models: string[], tags: string[], excludedTags: string[], strict: boolean) => void
-  onHeatChange?: (min?: number, max?: number) => void
-  onOrderChange: (order: 'random' | 'duration' | 'duration_asc' | 'recent' | 'recent_asc' | 'heat' | 'heat_asc') => void
-  nameSearch: string
-  onNameSearchChange: (q: string) => void
-  mediaKind: MediaKind | 'all'
-  onMediaKindChange: (kind: MediaKind | 'all') => void
-  onRandomizeSeed?: () => void
-  onRandomModeChange: (mode: 'random' | 'true_random') => void
   trueRandomCacheEnabled: boolean
   trueRandomCacheCount: number
   settingsBusy: boolean
   settingsHint: string
   onToggleTrueRandomCache: (enabled: boolean) => void
   onClearTrueRandomCache: () => void
-  cardWidth: number
-  onCardWidthChange: (width: number) => void
-  onCardWidthSave: (width: number) => void
 }
 
 export default function Filters({
@@ -41,29 +24,14 @@ export default function Filters({
   selectedTags,
   excludedTags,
   strict,
-  minHeat,
-  maxHeat,
-  order,
   editMode,
-  randomMode,
   onChange,
-  onHeatChange,
-  onOrderChange,
-  nameSearch,
-  onNameSearchChange,
-  mediaKind,
-  onMediaKindChange,
-  onRandomizeSeed,
-  onRandomModeChange,
   trueRandomCacheEnabled,
   trueRandomCacheCount,
   settingsBusy,
   settingsHint,
   onToggleTrueRandomCache,
   onClearTrueRandomCache,
-  cardWidth,
-  onCardWidthChange,
-  onCardWidthSave,
 }: Props) {
   const [models, setModels] = useState<Model[]>([])
   const [tags, setTags] = useState<Tag[]>([])
@@ -74,11 +42,16 @@ export default function Filters({
 
   const [modelOpenGroups, setModelOpenGroups] = useState<Record<string, boolean>>({})
   const [tagOpenGroups, setTagOpenGroups] = useState<Record<string, boolean>>({})
-  const [sectionOpen, setSectionOpen] = useState<{ filter: boolean; order: boolean; system: boolean; selected: boolean; models: boolean; tags: boolean }>({ filter: true, order: true, system: false, selected: true, models: true, tags: true })
+  const [sectionOpen, setSectionOpen] = useState<{ system: boolean; selected: boolean; models: boolean; tags: boolean }>({ system: false, selected: true, models: true, tags: true })
 
   useEffect(() => {
     fetchModels().then(setModels)
     fetchTags().then(setTags)
+    const onModelsChanged = () => {
+      fetchModels().then(setModels)
+    }
+    window.addEventListener('cw:models-changed', onModelsChanged)
+    return () => window.removeEventListener('cw:models-changed', onModelsChanged)
   }, [])
 
   const modelGroups = useMemo(() => {
@@ -263,123 +236,6 @@ export default function Filters({
           </section>
         )
       })()}
-      <section className="filter-section-card filter-section-card-emphasis" style={{ marginBottom: 12 }}>
-        <button
-          type="button"
-          className="section-header"
-          aria-expanded={sectionOpen.filter}
-          onClick={() => setSectionOpen(s => ({ ...s, filter: !s.filter }))}
-        >
-          <span className="section-name">筛选</span>
-          <span className={`caret${sectionOpen.filter ? ' open' : ''}`} />
-        </button>
-        {sectionOpen.filter && (
-          <div className="filter-section-body" style={{ margin: '12px 0' }}>
-            <label className="chip" style={{ display: 'inline-flex', marginBottom: 8 }}>
-              <input type="checkbox" checked={strict} onChange={e => onChange(selectedModels, selectedTags, excludedTags, e.target.checked)} />
-              <span>强关联</span>
-            </label>
-            <div className="filter-kind-seg" role="group" aria-label="媒体类型">
-              {(['all', 'image', 'video', 'audio', 'unknown'] as const).map(kind => (
-                <button
-                  key={kind}
-                  type="button"
-                  className={`filter-kind-btn${mediaKind === kind ? ' active' : ''}`}
-                  onClick={() => onMediaKindChange(kind)}
-                  title={`仅显示${MEDIA_KIND_LABELS[kind]}文件`}
-                >
-                  {MEDIA_KIND_LABELS[kind]}
-                </button>
-              ))}
-            </div>
-            <div className="filter-heat-stack">
-              <div className="filter-heat-label">热度</div>
-              <div className="filter-heat-row">
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  className="search-input filter-heat-input"
-                  placeholder="最小"
-                  value={minHeat ?? ''}
-                  onChange={e => {
-                    const val = e.target.value ? parseInt(e.target.value, 10) : undefined
-                    onHeatChange && onHeatChange(val, maxHeat)
-                  }}
-                />
-                <span className="filter-heat-separator" aria-hidden="true">-</span>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  className="search-input filter-heat-input"
-                  placeholder="最大"
-                  value={maxHeat ?? ''}
-                  onChange={e => {
-                    const val = e.target.value ? parseInt(e.target.value, 10) : undefined
-                    onHeatChange && onHeatChange(minHeat, val)
-                  }}
-                />
-              </div>
-            </div>
-            <input
-              className="search-input"
-              style={{ marginTop: 10 }}
-              value={nameSearch}
-              onChange={e => onNameSearchChange(e.target.value)}
-              placeholder="按名称模糊搜索"
-            />
-          </div>
-        )}
-      </section>
-      <section className="filter-section-card filter-section-card-emphasis" style={{ marginBottom: 12 }}>
-        <button
-          type="button"
-          className="section-header"
-          aria-expanded={sectionOpen.order}
-          onClick={() => setSectionOpen(s => ({ ...s, order: !s.order }))}
-        >
-          <span className="section-name">排序</span>
-          <span className={`caret${sectionOpen.order ? ' open' : ''}`} />
-        </button>
-        {sectionOpen.order && (
-          <div className="sort-segmented" style={{ marginTop: 8 }}>
-            <button
-              className={`sort-seg${order==='random' && randomMode==='random' ? ' active' : ''}`}
-              onClick={() => { onRandomModeChange('random'); onOrderChange('random') }}
-              title="随机排序"
-            >
-              随机
-            </button>
-            <button
-              className={`sort-seg${order==='random' && randomMode==='true_random' ? ' active' : ''}`}
-              onClick={() => { onRandomModeChange('true_random'); onOrderChange('random'); onRandomizeSeed && onRandomizeSeed() }}
-              title="真随机，每次不同"
-            >
-              真随机
-            </button>
-            <button
-              className={`sort-seg${order.startsWith('duration') ? ' active' : ''}`}
-              onClick={() => onOrderChange(order === 'duration' ? 'duration_asc' : 'duration')}
-              title={order === 'duration_asc' ? "按时长升序，点击切换降序" : "按时长降序，点击切换升序"}
-            >
-              时长<span className="sort-arrow">{order === 'duration_asc' ? '↑' : '↓'}</span>
-            </button>
-            <button
-              className={`sort-seg${order.startsWith('recent') ? ' active' : ''}`}
-              onClick={() => onOrderChange(order === 'recent' ? 'recent_asc' : 'recent')}
-              title={order === 'recent_asc' ? "按时间升序(旧->新)，点击切换降序" : "按时间降序(新->旧)，点击切换升序"}
-            >
-              最新<span className="sort-arrow">{order === 'recent_asc' ? '↑' : '↓'}</span>
-            </button>
-            <button
-              className={`sort-seg${order.startsWith('heat') ? ' active' : ''}`}
-              onClick={() => onOrderChange(order === 'heat' ? 'heat_asc' : 'heat')}
-              title={order === 'heat_asc' ? "按热度升序(冷->热)，点击切换降序" : "按热度降序(热->冷)，点击切换升序"}
-            >
-              热度<span className="sort-arrow">{order === 'heat_asc' ? '↑' : '↓'}</span>
-            </button>
-          </div>
-        )}
-      </section>
       <section className="filter-section-card" style={{ marginBottom: 12 }}>
         <div className="section-header-row">
           <button
@@ -556,26 +412,6 @@ export default function Filters({
                   {trueRandomCacheEnabled ? '缓存过滤已启用' : '缓存过滤已停用'}
                 </span>
                 <span className="cache-state-pill">已缓存 {trueRandomCacheCount} 条</span>
-              </div>
-              <div className="system-setting-row">
-                <div>
-                  <div className="system-setting-title">卡片宽度</div>
-                  <div className="muted">拖动调整瀑布流卡片列宽（{CARD_WIDTH_MIN}–{CARD_WIDTH_MAX}px）</div>
-                </div>
-                <input
-                  className="card-width-slider"
-                  type="range"
-                  min={CARD_WIDTH_MIN}
-                  max={CARD_WIDTH_MAX}
-                  step={CARD_WIDTH_STEP}
-                  value={cardWidth}
-                  onChange={e => onCardWidthChange(Number(e.target.value))}
-                  // 拖动/键盘结束时才持久化，避免拖动过程高频写 localStorage
-                  onPointerUp={e => onCardWidthSave(Number((e.target as HTMLInputElement).value))}
-                  onTouchEnd={e => onCardWidthSave(Number((e.target as HTMLInputElement).value))}
-                  onKeyUp={e => onCardWidthSave(Number((e.target as HTMLInputElement).value))}
-                />
-                <span className="card-width-value">{cardWidth}px</span>
               </div>
               <div className="system-setting-actions">
                 <button className="tool-btn" disabled={settingsBusy} onClick={onClearTrueRandomCache}>清理全部缓存</button>

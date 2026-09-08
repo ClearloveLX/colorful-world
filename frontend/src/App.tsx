@@ -5,8 +5,16 @@ import MediaGrid from './components/MediaGrid'
 import ParticleWhale from './components/ParticleWhale'
 import DigitileWhale from './components/DigitileWhale'
 import WhaleMark from './components/WhaleMark'
+import AmbientCursor from './components/AmbientCursor'
+import CommandBar from './components/CommandBar'
+import { useMagnetic } from './hooks/useMagnetic'
+import { scrollProgress } from './utils/motion'
+import { getEffectsEnabled, setEffectsEnabled } from './utils/effects'
 import type { MediaKind } from './types'
 import { loadCardWidth, saveCardWidth } from './utils/cardWidth'
+
+const RING_R = 21
+const RING_C = 2 * Math.PI * RING_R
 
 export default function App() {
   const [modelIds, setModelIds] = useState<string[]>([])
@@ -37,7 +45,11 @@ export default function App() {
     return y * 10000 + m * 100 + day
   })
   const [showTop, setShowTop] = useState(false)
-  const [pageProgress, setPageProgress] = useState({ width: 0, done: false })
+  const [scrolled, setScrolled] = useState(false)
+  const [effects, setEffects] = useState<boolean>(() => getEffectsEnabled())
+  const [gridStats, setGridStats] = useState<{ loaded: number; hasMore: boolean; loading: boolean }>({ loaded: 0, hasMore: true, loading: false })
+  const ringRef = useRef<SVGCircleElement | null>(null)
+  const backTopRef = useMagnetic<HTMLButtonElement>(0.3, 110)
   const idleTimerRef = useRef<number | null>(null)
   const settingsHintTimerRef = useRef<number | null>(null)
   const loadTrueRandomSettings = useCallback(async () => {
@@ -59,12 +71,47 @@ export default function App() {
     settingsHintTimerRef.current = window.setTimeout(() => setSettingsHint(''), 1800)
   }, [])
   useEffect(() => {
+    let frame: number | null = null
+    const apply = () => {
+      frame = null
+      const doc = document.documentElement
+      const top = window.scrollY
+      const p = scrollProgress(top, doc.scrollHeight, window.innerHeight)
+      if (ringRef.current) {
+        ringRef.current.style.strokeDashoffset = String(RING_C * (1 - p))
+      }
+      setShowTop(top > 600)
+      setScrolled(top > 200)
+    }
     const onScroll = () => {
-      setShowTop(window.scrollY > 600)
+      if (frame === null) frame = requestAnimationFrame(apply)
     }
     window.addEventListener('scroll', onScroll, { passive: true })
-    onScroll()
-    return () => window.removeEventListener('scroll', onScroll)
+    window.addEventListener('resize', onScroll, { passive: true })
+    apply()
+    return () => {
+      window.removeEventListener('scroll', onScroll)
+      window.removeEventListener('resize', onScroll)
+      if (frame !== null) cancelAnimationFrame(frame)
+    }
+  }, [])
+  const handleStatsChange = useCallback((s: { loaded: number; hasMore: boolean; loading: boolean }) => {
+    setGridStats(prev => (
+      prev.loaded === s.loaded && prev.hasMore === s.hasMore && prev.loading === s.loading ? prev : s
+    ))
+  }, [])
+  const activeFilterCount = modelIds.length + tagIds.length + excludeTagIds.length
+    + (minHeat !== undefined ? 1 : 0) + (maxHeat !== undefined ? 1 : 0)
+    + (nameSearch.trim() ? 1 : 0) + (mediaKind !== 'all' ? 1 : 0)
+  const resetFilters = useCallback(() => {
+    setModelIds([])
+    setTagIds([])
+    setExcludeTagIds([])
+    setMinHeat(undefined)
+    setMaxHeat(undefined)
+    setNameSearch('')
+    setMediaKind('all')
+    setStrict(true)
   }, [])
   useEffect(() => {
     if (locked) {
@@ -198,21 +245,10 @@ export default function App() {
     })()
   }, [locked])
 
-  // Page load progress simulation
-  useEffect(() => {
-    if (locked) return
-    let w = 0
-    const timer = setInterval(() => {
-      w += (100 - w) * 0.25
-      if (w > 99) { w = 100; clearInterval(timer); setPageProgress({ width: 100, done: true }) }
-      else setPageProgress({ width: w, done: false })
-    }, 100)
-    return () => clearInterval(timer)
-  }, [locked])
+  // 顶部加载进度线由 MediaGrid 依据真实数据请求驱动（见 MediaGrid 的 load-bar）
 
   return (
     <div className="app-layout">
-      {!locked && <div className={`page-progress${pageProgress.done ? ' done' : ''}`} style={{ width: `${pageProgress.width}%` }} />}
       {locked && (
         <div className="lock-overlay">
           <ParticleWhale className="lock-whale" showWhale={false} opacity={0.9} />
@@ -246,46 +282,59 @@ export default function App() {
       {!locked && (
         <>
           <ParticleWhale className="app-ambient-bg" showWhale={false} density={0} opacity={0.5} />
+          <AmbientCursor />
           <aside className="app-sidebar-shell">
             <Filters
               selectedModels={modelIds}
               selectedTags={tagIds}
               excludedTags={excludeTagIds}
               strict={strict}
-              minHeat={minHeat}
-              maxHeat={maxHeat}
-              order={order}
               editMode={editMode}
-              randomMode={randomMode}
-              nameSearch={nameSearch}
-              mediaKind={mediaKind}
-              onRandomizeSeed={() => setSeed(Date.now() + Math.floor(Math.random()*1e9))}
-              onRandomModeChange={(mode) => setRandomMode(mode)}
               onChange={(m, t, ex, s) => {
                 setModelIds(m)
                 setTagIds(t)
                 setExcludeTagIds(ex)
                 setStrict(s)
               }}
-              onHeatChange={(min, max) => {
-                setMinHeat(min)
-                setMaxHeat(max)
-              }}
-              onOrderChange={(o) => setOrder(o)}
-              onNameSearchChange={(q) => setNameSearch(q)}
-              onMediaKindChange={(k) => setMediaKind(k)}
               trueRandomCacheEnabled={trueRandomCacheEnabled}
               trueRandomCacheCount={trueRandomCacheCount}
               settingsBusy={settingsBusy}
               settingsHint={settingsHint}
               onToggleTrueRandomCache={onToggleTrueRandomCache}
               onClearTrueRandomCache={onClearTrueRandomCache}
-              cardWidth={cardWidth}
-              onCardWidthChange={handleCardWidthChange}
-              onCardWidthSave={handleCardWidthSave}
             />
           </aside>
           <main className="app-main-shell">
+            <CommandBar
+              scrolled={scrolled}
+              mediaKind={mediaKind}
+              onMediaKindChange={setMediaKind}
+              order={order}
+              randomMode={randomMode}
+              onOrderChange={setOrder}
+              onRandomModeChange={setRandomMode}
+              onRandomizeSeed={() => setSeed(Date.now() + Math.floor(Math.random()*1e9))}
+              strict={strict}
+              onStrictChange={setStrict}
+              minHeat={minHeat}
+              maxHeat={maxHeat}
+              onHeatChange={(min, max) => {
+                setMinHeat(min)
+                setMaxHeat(max)
+              }}
+              cardWidth={cardWidth}
+              onCardWidthChange={handleCardWidthChange}
+              onCardWidthSave={handleCardWidthSave}
+              nameSearch={nameSearch}
+              onNameSearchChange={setNameSearch}
+              activeFilterCount={activeFilterCount}
+              onResetFilters={resetFilters}
+              effects={effects}
+              onToggleEffects={() => { const next = !effects; setEffectsEnabled(next); setEffects(next) }}
+              loadedCount={gridStats.loaded}
+              hasMore={gridStats.hasMore}
+              loading={gridStats.loading}
+            />
             <MediaGrid
               modelIds={modelIds}
               tagIds={tagIds}
@@ -305,15 +354,28 @@ export default function App() {
               onLocateRequestClear={handleLocateRequestClear}
               onTagClick={onTagClick}
               onModelClick={onModelClick}
+              onStatsChange={handleStatsChange}
             />
           </main>
           <button
+            ref={backTopRef}
             className={`back-to-top${showTop ? ' show' : ''}`}
             aria-label="回到顶部"
             title="回到顶部"
             onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
           >
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <svg className="btt-ring" viewBox="0 0 46 46" aria-hidden="true">
+              <circle className="btt-ring-track" cx="23" cy="23" r={RING_R} />
+              <circle
+                ref={ringRef}
+                className="btt-ring-progress"
+                cx="23"
+                cy="23"
+                r={RING_R}
+                style={{ strokeDasharray: RING_C, strokeDashoffset: RING_C }}
+              />
+            </svg>
+            <svg className="btt-arrow" width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
               <path d="M12 5l-7 7h4v7h6v-7h4l-7-7z" fill="currentColor"/>
             </svg>
           </button>
