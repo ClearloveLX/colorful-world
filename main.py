@@ -5885,7 +5885,17 @@ class ImageClassifierApp:
             focus = manager_window.focus_get()
             keysym = event.keysym
             if keysym == 'Escape':
-                # 有搜索词先清搜索，再按一次才关窗（避免顺手把窗口关了）
+                # Esc 一级一级往回退：先清掉正在输入的框，再清搜索，最后才关窗口。
+                # 直接关窗会连带丢掉刚敲了一半的标签名。
+                # 只清单行输入框（Entry），不碰「简介」那个多行 Text —— 那是正文，误清会丢内容。
+                if isinstance(focus, (ttk.Entry, tk.Entry)):
+                    try:
+                        if focus.get():
+                            focus.delete(0, tk.END)
+                            set_status("已清空输入")
+                            return 'break'
+                    except Exception:
+                        pass
                 if search_entry.get():
                     search_entry.delete(0, tk.END)
                     filter_list()
