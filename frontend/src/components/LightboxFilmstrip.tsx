@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef } from 'react'
 import type { MediaItem } from '../types'
-import { coverUrl, isAudioMedia, isVideoFile, stripMediaExtension } from '../utils/format'
+import { coverUrl, mediaKindOf, stripMediaExtension } from '../utils/format'
 
 type Props = {
   items: MediaItem[]
@@ -35,7 +35,9 @@ function LightboxFilmstrip({ items, index, onSelect }: Props) {
     <div className="filmstrip" onClick={e => e.stopPropagation()}>
       <div className="filmstrip-track" ref={trackRef}>
         {list.map(({ item, i }) => {
-          const kind = isVideoFile(item.file_type, item.media_kind) ? 'video' : isAudioMedia(item.file_type, item.media_kind) ? 'audio' : 'image'
+          // 用 mediaKindOf，不要用 isVideoFile：后者对 audio 也返回 true（format.ts:19），
+          // 会让音频缩略图显示成视频角标 ▶。unknown 与 image 一样不显示角标。
+          const kind = mediaKindOf(item.file_type, item.media_kind)
           return (
             <button
               key={item.id}
@@ -48,7 +50,9 @@ function LightboxFilmstrip({ items, index, onSelect }: Props) {
               aria-current={i === index}
             >
               <img src={coverUrl(item)} alt="" loading="lazy" decoding="async" draggable={false} />
-              {kind !== 'image' && <span className="filmstrip-kind" aria-hidden>{kind === 'video' ? '▶' : '♫'}</span>}
+              {kind !== 'image' && kind !== 'unknown' && (
+                <span className="filmstrip-kind" aria-hidden>{kind === 'video' ? '▶' : '♫'}</span>
+              )}
             </button>
           )
         })}

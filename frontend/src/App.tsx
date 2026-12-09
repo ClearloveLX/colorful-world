@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { validatePassword, fetchCurrentPassword, fetchTrueRandomCacheSettings, updateTrueRandomCacheSettings, clearTrueRandomCache } from './api'
+import { fetchTrueRandomCacheSettings, updateTrueRandomCacheSettings, clearTrueRandomCache } from './api'
 import Filters from './components/Filters'
 import MediaGrid from './components/MediaGrid'
 import ParticleWhale from './components/ParticleWhale'
-import DigitileWhale from './components/DigitileWhale'
-import WhaleMark from './components/WhaleMark'
 import AmbientCursor from './components/AmbientCursor'
 import CommandBar from './components/CommandBar'
+import LockScreen from './components/LockScreen'
 import { useMagnetic } from './hooks/useMagnetic'
 import { scrollProgress } from './utils/motion'
 import { getEffectsEnabled, setEffectsEnabled } from './utils/effects'
 import type { MediaKind } from './types'
 import { loadCardWidth, saveCardWidth } from './utils/cardWidth'
+import { useDebouncedSearch } from './utils/searchDebounce'
+import { convertDurationValue, parseDurationMs, type DurationUnit } from './utils/durationFilter'
+import { convertSizeValue, parseSizeBytes, type SizeUnit } from './utils/sizeFilter'
 
 const RING_R = 21
 const RING_C = 2 * Math.PI * RING_R
@@ -23,13 +25,36 @@ export default function App() {
   const [strict, setStrict] = useState<boolean>(true)
   const [minHeat, setMinHeat] = useState<number | undefined>()
   const [maxHeat, setMaxHeat] = useState<number | undefined>()
+  /**
+   * 时长范围：**输入框保存原始文本，单位只决定解释方式**（允许 1.5 分这种小数）。
+   * 真正发给后端的是换算成毫秒的 minDurationMs / maxDurationMs。
+   */
+  const [minDuration, setMinDuration] = useState<string>('')
+  const [maxDuration, setMaxDuration] = useState<string>('')
+  const [durationUnit, setDurationUnit] = useState<DurationUnit>('sec')
+  const minDurationMs = parseDurationMs(minDuration, durationUnit)
+  const maxDurationMs = parseDurationMs(maxDuration, durationUnit)
+  /**
+   * 文件大小范围：与时长同一套写法 —— 输入框存原始文本，单位（KB/MB/GB）只决定
+   * 解释方式；发给后端的是换算成字节的 minSizeBytes / maxSizeBytes。
+   */
+  const [minSize, setMinSize] = useState<string>('')
+  const [maxSize, setMaxSize] = useState<string>('')
+  const [sizeUnit, setSizeUnit] = useState<SizeUnit>('mb')
+  const minSizeBytes = parseSizeBytes(minSize, sizeUnit)
+  const maxSizeBytes = parseSizeBytes(maxSize, sizeUnit)
   const [order, setOrder] = useState<'random' | 'duration' | 'duration_asc' | 'recent' | 'recent_asc' | 'heat' | 'heat_asc'>('random')
   const [randomMode, setRandomMode] = useState<'random' | 'true_random'>('random')
+  /** 搜索框的实时输入（受控，打字必须零延迟回显） */
   const [nameSearch, setNameSearch] = useState<string>('')
+  /**
+   * 真正发给后端的搜索词：键盘停下 650ms 才提交。
+   * 本库 20 万条，一次文件名 LIKE 是全表扫描（约 2.6s），逐字请求会打满 CPU。
+   * `searchPending` 让命令栏可以提示"输入中"，不会让人以为搜索没反应。
+   */
+  const [committedSearch, searchPending] = useDebouncedSearch(nameSearch)
   const [mediaKind, setMediaKind] = useState<MediaKind | 'all'>('all')
   const [locked, setLocked] = useState<boolean>(true)
-  const [code, setCode] = useState<string>('')
-  const [error, setError] = useState<string>('')
   const [trueRandomCacheEnabled, setTrueRandomCacheEnabled] = useState(true)
   const [trueRandomCacheCount, setTrueRandomCacheCount] = useState(0)
   const [settingsBusy, setSettingsBusy] = useState(false)
@@ -65,6 +90,30 @@ export default function App() {
   const handleCardWidthSave = useCallback((w: number) => {
     saveCardWidth(w, window.localStorage)
   }, [])
+  const handleDurationChange = useCallback((min: string, max: string) => {
+    setMinDuration(min)
+    setMaxDuration(max)
+  }, [])
+  const handleDurationUnitChange = useCallback((unit: DurationUnit) => {
+    if (unit === durationUnit) return
+    // 换算输入值，保证"有效时长"不变（60 秒 → 1 分）；
+    // 否则 120 会从 120 秒突然变成 120 分，属于静默改变筛选结果。
+    setDurationUnit(unit)
+    setMinDuration(v => convertDurationValue(v, durationUnit, unit))
+    setMaxDuration(v => convertDurationValue(v, durationUnit, unit))
+  }, [durationUnit])
+  const handleSizeChange = useCallback((min: string, max: string) => {
+    setMinSize(min)
+    setMaxSize(max)
+  }, [])
+  const handleSizeUnitChange = useCallback((unit: SizeUnit) => {
+    if (unit === sizeUnit) return
+    // 与时长同理：换算输入值保证"有效大小"不变（2048 KB → 2 MB），
+    // 否则 500 会从 500 KB 突然变成 500 GB，属于静默改变筛选结果。
+    setSizeUnit(unit)
+    setMinSize(v => convertSizeValue(v, sizeUnit, unit))
+    setMaxSize(v => convertSizeValue(v, sizeUnit, unit))
+  }, [sizeUnit])
   const flashSettingsHint = useCallback((text: string) => {
     setSettingsHint(text)
     if (settingsHintTimerRef.current) window.clearTimeout(settingsHintTimerRef.current)
@@ -102,6 +151,8 @@ export default function App() {
   }, [])
   const activeFilterCount = modelIds.length + tagIds.length + excludeTagIds.length
     + (minHeat !== undefined ? 1 : 0) + (maxHeat !== undefined ? 1 : 0)
+    + (minDurationMs !== undefined ? 1 : 0) + (maxDurationMs !== undefined ? 1 : 0)
+    + (minSizeBytes !== undefined ? 1 : 0) + (maxSizeBytes !== undefined ? 1 : 0)
     + (nameSearch.trim() ? 1 : 0) + (mediaKind !== 'all' ? 1 : 0)
   const resetFilters = useCallback(() => {
     setModelIds([])
@@ -109,6 +160,12 @@ export default function App() {
     setExcludeTagIds([])
     setMinHeat(undefined)
     setMaxHeat(undefined)
+    setMinDuration('')
+    setMaxDuration('')
+    setDurationUnit('sec')
+    setMinSize('')
+    setMaxSize('')
+    setSizeUnit('mb')
     setNameSearch('')
     setMediaKind('all')
     setStrict(true)
@@ -125,8 +182,6 @@ export default function App() {
       if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current)
       idleTimerRef.current = window.setTimeout(() => {
         setLocked(true)
-        setCode('')
-        setError('')
       }, 10 * 60 * 1000)
     }
     const onActivity = () => resetIdle()
@@ -218,67 +273,12 @@ export default function App() {
   const onModelClick = useCallback((id: string) => {
     setModelIds([id])
   }, [])
-  const onSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault()
-    setError('')
-    const s = code.trim()
-    if (!s) { setError(''); return }
-    try {
-      const r = await validatePassword(s)
-      if (r.ok) { setLocked(false); setCode(''); return }
-      setError('密码错误或已过期')
-    } catch {
-      setError('请求失败，请稍后重试')
-    }
-  }
-  useEffect(() => {
-    if (!locked) return
-    // 预取访问码写入 localStorage 供用户查看；输入框始终由用户手动输入，不自动填充（必需功能，用户指定不可移除）
-    ;(async () => {
-      try {
-        const r = await fetchCurrentPassword()
-        const v = String(r.code || '')
-        try {
-          window.localStorage.setItem('cw_access_code', v)
-        } catch {}
-      } catch {}
-    })()
-  }, [locked])
-
   // 顶部加载进度线由 MediaGrid 依据真实数据请求驱动（见 MediaGrid 的 load-bar）
 
   return (
     <div className="app-layout">
-      {locked && (
-        <div className="lock-overlay">
-          <ParticleWhale className="lock-whale" showWhale={false} opacity={0.9} />
-          <DigitileWhale className="lock-digitile" spin={false} loose={1} />
-          <div className="lock-scrim" />
-          <form className="lock-card" onSubmit={onSubmit}>
-            <div className="lock-brand">
-              <WhaleMark className="lock-brand-mark" />
-              <div className="lock-brand-copy">
-                <div className="lock-eyebrow">COLORFULWORLD</div>
-                <div className="lock-title">输入密码进入</div>
-              </div>
-            </div>
-            <input
-              className="lock-input"
-              type="password"
-              autoFocus
-              aria-label="访问密码"
-              autoComplete="off"
-              value={code}
-              onChange={e => setCode(e.target.value)}
-              placeholder="请输入访问密码"
-            />
-            <div className="lock-actions">
-              <button className="lock-btn" type="submit">进入</button>
-            </div>
-            {error && <div className="lock-error">{error}</div>}
-          </form>
-        </div>
-      )}
+      {locked && <LockScreen onUnlock={() => setLocked(false)} />}
+
       {!locked && (
         <>
           <ParticleWhale className="app-ambient-bg" showWhale={false} density={0} opacity={0.5} />
@@ -322,11 +322,22 @@ export default function App() {
                 setMinHeat(min)
                 setMaxHeat(max)
               }}
+              minDuration={minDuration}
+              maxDuration={maxDuration}
+              durationUnit={durationUnit}
+              onDurationChange={handleDurationChange}
+              onDurationUnitChange={handleDurationUnitChange}
+              minSize={minSize}
+              maxSize={maxSize}
+              sizeUnit={sizeUnit}
+              onSizeChange={handleSizeChange}
+              onSizeUnitChange={handleSizeUnitChange}
               cardWidth={cardWidth}
               onCardWidthChange={handleCardWidthChange}
               onCardWidthSave={handleCardWidthSave}
               nameSearch={nameSearch}
               onNameSearchChange={setNameSearch}
+              searchPending={searchPending}
               activeFilterCount={activeFilterCount}
               onResetFilters={resetFilters}
               effects={effects}
@@ -342,10 +353,14 @@ export default function App() {
               strict={strict}
               minHeat={minHeat}
               maxHeat={maxHeat}
+              minDurationMs={minDurationMs}
+              maxDurationMs={maxDurationMs}
+              minSizeBytes={minSizeBytes}
+              maxSizeBytes={maxSizeBytes}
               order={order}
               randomMode={randomMode}
               trueRandomCacheEnabled={trueRandomCacheEnabled}
-              nameSearch={nameSearch}
+              searchTerm={committedSearch}
               mediaKind={mediaKind}
               seed={seed}
               cardWidthTarget={cardWidth}

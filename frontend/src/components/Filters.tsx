@@ -197,6 +197,14 @@ export default function Filters({
                             onClick={() => onChange(selectedModels, selectedTags.filter(x => x !== id), excludedTags, strict)}
                             title="移除该标签"
                           >
+                            {t?.preview_image_path ? (
+                              <img
+                                className="tag-avatar"
+                                src={t.preview_image_path}
+                                alt=""
+                                onError={e => { e.currentTarget.style.display = 'none' }}
+                              />
+                            ) : null}
                             <span>{t?.name || id}</span>
                             <span aria-hidden="true">×</span>
                           </button>
@@ -219,6 +227,14 @@ export default function Filters({
                             onClick={() => onChange(selectedModels, selectedTags, excludedTags.filter(x => x !== id), strict)}
                             title="移除该排除"
                           >
+                            {t?.preview_image_path ? (
+                              <img
+                                className="tag-avatar"
+                                src={t.preview_image_path}
+                                alt=""
+                                onError={e => { e.currentTarget.style.display = 'none' }}
+                              />
+                            ) : null}
                             <span>{t?.name || id}</span>
                             <span aria-hidden="true">×</span>
                           </button>
@@ -359,6 +375,15 @@ export default function Filters({
                             onClick={(e) => { e.stopPropagation(); e.currentTarget.blur(); applyInclude(t.id); }}
                             title="包含"
                           ><span className="tag-action-glyph">+</span></button>
+                          {t.preview_image_path ? (
+                            <img
+                              className="tag-avatar"
+                              src={t.preview_image_path}
+                              alt=""
+                              loading="lazy"
+                              onError={e => { e.currentTarget.style.display = 'none' }}
+                            />
+                          ) : null}
                           <span>{t.name} <span className="file-count">({t.file_count ?? 0})</span></span>
                           <button
                             className={`tag-action-btn exclude-btn${excludedTags.includes(t.id) ? ' active' : ''}${btnBurst?.id === t.id && btnBurst.type === 'ex' ? ' burst' : ''}`}

@@ -94,6 +94,15 @@ export default function TagPicker({ open, onClose, onApply, title }: Props) {
                       onClick={toggle}
                       aria-pressed={isSel}
                     >
+                      {t.preview_image_path ? (
+                        <img
+                          className="tag-avatar"
+                          src={t.preview_image_path}
+                          alt=""
+                          loading="lazy"
+                          onError={e => { e.currentTarget.style.display = 'none' }}
+                        />
+                      ) : null}
                       <span>{t.name}</span>
                       {isSel && <span className="tag-picker-check">✓</span>}
                     </button>

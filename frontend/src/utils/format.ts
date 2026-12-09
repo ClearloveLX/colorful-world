@@ -65,10 +65,20 @@ export function stripMediaExtension(title: string): string {
 /**
  * 卡片 / 胶片条封面地址：优先库内缩略图 → /api/thumb 按需生成 → 原文件兜底。
  * MediaCard 与 Lightbox 胶片条共用，避免两处规则漂移。
+ *
+ * `/api/thumb` 带 `immutable, max-age=31536000`，所以 URL 必须能唯一标识内容，
+ * 否则源文件被原地覆盖后会一直显示旧图。`cover_version`（源文件 mtime）就是
+ * 这个版本号；后端缺这个字段时退化成无版本号的老行为（仍可用，只是覆盖同名
+ * 文件后要等浏览器缓存过期）。
  */
-export function coverUrl(item: Pick<MediaItem, 'thumbnail_path' | 'file_path'>): string {
+export function coverUrl(item: Pick<MediaItem, 'thumbnail_path' | 'file_path' | 'cover_version'>): string {
   if (item.thumbnail_path) return item.thumbnail_path
   const p = item.file_path || ''
-  if (p.includes('/api/file?path=')) return p.replace('/api/file?path=', '/api/thumb?path=')
+  if (p.includes('/api/file?path=')) {
+    const url = p.replace('/api/file?path=', '/api/thumb?path=')
+    const v = item.cover_version
+    if (v == null) return url
+    return `${url}&v=${encodeURIComponent(String(v))}`
+  }
   return p
 }

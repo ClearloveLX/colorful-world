@@ -83,6 +83,12 @@ export type MediaQuery = {
   strict?: boolean
   min_heat?: number
   max_heat?: number
+  /** 时长范围（毫秒，对应 files.duration_ms）；不传 = 该端不限 */
+  min_duration_ms?: number
+  max_duration_ms?: number
+  /** 文件大小范围（字节，对应 files.file_size）；不传 = 该端不限 */
+  min_size_bytes?: number
+  max_size_bytes?: number
   order?: 'recent' | 'recent_asc' | 'random' | 'duration' | 'duration_asc' | 'heat' | 'heat_asc'
   seed?: number
   name?: string
@@ -119,6 +125,10 @@ export type PositionQuery = {
   strict?: boolean
   min_heat?: number
   max_heat?: number
+  min_duration_ms?: number
+  max_duration_ms?: number
+  min_size_bytes?: number
+  max_size_bytes?: number
   name?: string
   media_kind?: MediaKind | 'all'
   page_size?: number
@@ -138,6 +148,10 @@ export async function fetchFilePosition(fileId: string, params: PositionQuery): 
     strict: params.strict ?? true,
     min_heat: params.min_heat,
     max_heat: params.max_heat,
+    min_duration_ms: params.min_duration_ms,
+    max_duration_ms: params.max_duration_ms,
+    min_size_bytes: params.min_size_bytes,
+    max_size_bytes: params.max_size_bytes,
     order: params.order,
     name: (params.name ?? '').trim() || undefined,
     media_kind: params.media_kind && params.media_kind !== 'all' ? params.media_kind : undefined,
@@ -157,6 +171,10 @@ export async function fetchMedia(params: MediaQuery, signal?: AbortSignal): Prom
     strict: params.strict ?? true,
     min_heat: params.min_heat,
     max_heat: params.max_heat,
+    min_duration_ms: params.min_duration_ms,
+    max_duration_ms: params.max_duration_ms,
+    min_size_bytes: params.min_size_bytes,
+    max_size_bytes: params.max_size_bytes,
     order: params.order,
     seed: params.seed,
     name: (params.name ?? '').trim() || undefined,

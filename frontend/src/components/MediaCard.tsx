@@ -2,8 +2,12 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { MediaItem } from '../types'
 import { likeMedia, dislikeMedia } from '../api'
 import { coverUrl, formatDurationZh, formatFileSize, isAudioMedia, isVideoFile, mediaKindOf } from '../utils/format'
-import { rafThrottle, tiltFromPointer } from '../utils/motion'
+import {
+  rafThrottle, tiltFromPointer, coverPhase, previewWorthStarting, cardGeometrySignature,
+  coverStatus, setCoverStatus,
+} from '../utils/motion'
 import { useEffectsEnabled } from '../utils/effects'
+import { closestInteractiveTarget } from '../utils/interactiveTarget'
 type Props = {
   item: MediaItem
   index: number
@@ -31,26 +35,92 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
   /** 封面：优先库内缩略图；缺失时走 /api/thumb 按需生成（磁盘+浏览器双缓存），避免直接拉原图 */
   const cover = useMemo(() => coverUrl(item), [item])
   const cardRef = useRef<HTMLDivElement | null>(null)
+  /**
+   * 这次按下是否起手于卡片内的控件（点赞/倒赞/定位/勾选/标签…）。
+   * 指针在按下过程中飘出控件时，浏览器会把 click 派发到 mousedown / mouseup 两个目标的
+   * **共同祖先**——按钮自己的 onClick 收不到，封面却收到了"点击" → 多选模式下误勾选、普通模式下误开灯箱。
+   * 记下起手位置，就能把这种被重定向的点击按"手势已取消"处理。
+   * 每次卡片内的按下都会重新赋值，因此不会残留到下一次点击。
+   */
+  const pressFromControlRef = useRef<boolean>(false)
+  /**
+   * 卡片内所有按下的统一登记口（capture 阶段，早于任何控件自己的处理）。
+   *
+   * 为什么必须在这里做两件事：
+   * 1) `.card:active` 会把整卡缩到 0.986（`.card:active .card-tilt`）。卡片越高，按钮被抬走越多
+   *    ——874px 高的卡片上点赞按钮会移动 13px，比按钮半高(13.5px)还大。于是"按下→松手"这
+   *    100ms 里按钮从指针下溜走，mouseup 落到 .card-content，click 被派发到没有处理函数的祖先上：
+   *    **点赞/倒赞看起来点了没反应**（实测：按住 200ms 的干净点击一个请求都不发）。
+   *    按下控件时给卡片打上 `control-press`，CSS 里据此跳过这条收缩。
+   * 2) `setPointerCapture` 把指针绑到被按下的控件上：之后无论指针飘到哪，mouseup/click 都回到
+   *    这个控件，点击不会再"丢"给祖先。
+   */
+  const onCardPointerDownCapture = (e: React.PointerEvent) => {
+    const control = closestInteractiveTarget(e.target)
+    pressFromControlRef.current = control !== null
+    cardRef.current?.classList.toggle('control-press', control !== null)
+    if (control instanceof HTMLElement) {
+      try { control.setPointerCapture(e.pointerId) } catch {}
+    }
+  }
   const [ripple, setRipple] = useState<{x:number;y:number;key:number}|null>(null)
-  const [imgLoaded, setImgLoaded] = useState(false)
   const [inView, setInView] = useState(false)
-  const [imgSrc, setImgSrc] = useState<string>(cover)
+  /**
+   * 封面地址：任何一张卡片换图都必须从库内封面重新开始。
+   * （virtual list 里 DOM 可能被复用，state 初始化只跑一次，所以这里要显式对齐）
+   */
+  const [imgSrc, setImgSrc] = useState<string>(() => cover || item.file_path || '')
   const [triedFallback, setTriedFallback] = useState<boolean>(false)
   const [imgFailed, setImgFailed] = useState<boolean>(false)
+  const useFallback = imgFailed && !triedFallback && !!cover && cover !== item.file_path
+  /** 已经加载完成 / 本次会话早已加载过 → 直接呈现，不再淡入 */
+  const cached = imgFailed ? false : coverStatus(imgSrc) === 'ok'
+  const [landed, setLanded] = useState<boolean>(cached)
+  const phase = coverPhase(inView, landed, cached, imgFailed && !useFallback)
+  /**
+   * 占位模糊层必须**留在 DOM 里淡出**，直到淡出结束才允许卸载。
+   * 直接跟着 phase 卸载会砍掉 transition：占位层瞬间消失、图片还在 opacity:0，
+   * 中间那一帧露出深色底 —— 就是"突然闪一下"。所以用 landedOnce 闩住，
+   * 等 transitionend（或兜底定时器）再摘。
+   */
+  const [landedOnce, setLandedOnce] = useState<boolean>(cached)
+  const [placeholderDone, setPlaceholderDone] = useState<boolean>(cached)
+  const showPlaceholder = phase !== 'pending' && !placeholderDone
   const [sizeOverride, setSizeOverride] = useState<number | null>(null)
+  const placeholderRef = useRef<HTMLDivElement | null>(null)
+  /** 模糊层淡出结束（或兜底 700ms 到点）后再真正卸载 */
+  useEffect(() => {
+    if (!landedOnce || placeholderDone) return
+    const node = placeholderRef.current
+    const finish = () => setPlaceholderDone(true)
+    const onEnd = (e: TransitionEvent) => { if (e.propertyName === 'opacity') finish() }
+    node?.addEventListener('transitionend', onEnd)
+    const fallback = window.setTimeout(finish, 700)
+    return () => {
+      node?.removeEventListener('transitionend', onEnd)
+      window.clearTimeout(fallback)
+    }
+  }, [landedOnce, placeholderDone])
   const clickTimerRef = useRef<number | null>(null)
   const [heat, setHeat] = useState<number>(Number(item.heat_value ?? 0))
-  const [liking, setLiking] = useState<boolean>(false)
-  const [disliking, setDisliking] = useState<boolean>(false)
   const mutationInFlightRef = useRef<boolean>(false)
-  const lastClickRef = useRef<number>(0)
-  const lastClickDownRef = useRef<number>(0)
+  /**
+   * 待提交的净点击量（+1 点赞 / -1 倒赞），逐个提交。
+   * 旧实现用 `busy`(=请求在飞) + 420ms 节流把点击**静默丢掉**：实测连点两次(间隔 120ms)只发 1 个请求、
+   * 点 3 次也只加 1 —— 用户看到的就是"点了没反应"。现在每次点击都入队、必然落库。
+   */
+  const heatQueueRef = useRef<number>(0)
+  const heatFlushingRef = useRef<boolean>(false)
   const [flyKey, setFlyKey] = useState<number | null>(null)
   const [flyDownKey, setFlyDownKey] = useState<number | null>(null)
-  const [dispHeat, setDispHeat] = useState<number>(Number(item.heat_value ?? 0))
+  /** 热度展示值 —— 首帧由 React 渲染，之后由动画循环直接写 DOM 文本 */
+  const dispHeatRef = useRef<number>(Number(item.heat_value ?? 0))
   const heatAnimRef = useRef<number | null>(null)
-  const [heatBumpKey, setHeatBumpKey] = useState<number | null>(null)
-  const busy = liking || disliking
+  const heatCountRef = useRef<HTMLSpanElement | null>(null)
+  const heatCountTextRef = useRef<string>('')
+  /** 命令式回调 ref：元素重新挂载时不会被旧引用清空（配合 key 切换用） */
+  const setHeatCountEl = useCallback((el: HTMLSpanElement | null) => { heatCountRef.current = el }, [])
+  const [isBump, setIsBump] = useState(false)
 
   /** ── 3D 倾斜 / 光斑（仅鼠标设备；只在封面上生效，信息区保持静止）── */
   /** 特效总开关（命令栏可切换）+ pointerType 二次过滤触屏 */
@@ -62,6 +132,8 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
   const previewVideoRef = useRef<HTMLVideoElement | null>(null)
   const previewBrokenRef = useRef<boolean>(false)
   const [previewing, setPreviewing] = useState(false)
+  /** 最近一次指针位置（封面/卡片级都记录），用于判断"路过"还是"停留" */
+  const lastPointerRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
 
   /**
    * 封面在「未变换」坐标系下的矩形（用 offset* 推导，不受 transform 影响）。
@@ -70,11 +142,14 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
    * 倾斜只作用在内层 .card-tilt 上，且只在封面区域内生效。
    */
   const coverZoneRef = useRef<{ left: number; top: number; width: number; height: number; sy: number } | null>(null)
+  const geometrySigRef = useRef<string>('')
   const measureCoverZone = useCallback(() => {
     const card = cardRef.current
     const cover = coverRef.current
     if (!card || !cover) return null
     const r = card.getBoundingClientRect()
+    const sig = cardGeometrySignature(r.width, r.height, cover.offsetHeight)
+    geometrySigRef.current = sig
     return {
       left: r.left + cover.offsetLeft,
       top: r.top + cover.offsetTop,
@@ -84,14 +159,28 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
     }
   }, [])
   const getCoverZone = useCallback(() => {
+    const card = cardRef.current
+    const cover = coverRef.current
+    if (!card || !cover) return null
     const cached = coverZoneRef.current
-    if (cached && cached.sy === window.scrollY) return cached
+    /**
+     * 缓存命中条件：滚动位置未变 **且卡片几何未变**。
+     * 几何指纹来自 offsetWidth/offsetHeight —— 纯读值，不触发布局；
+     * 只有真正变化时（图片落地、列宽调整、resize）才走一次 getBoundingClientRect。
+     */
+    if (cached && cached.sy === window.scrollY
+      && geometrySigRef.current === cardGeometrySignature(card.offsetWidth, card.offsetHeight, cover.offsetHeight)) {
+      return cached
+    }
     const next = measureCoverZone()
     coverZoneRef.current = next
     return next
   }, [measureCoverZone])
-  // 封面高度会随图片加载/比例确定而变化，缓存作废重测
-  useEffect(() => { coverZoneRef.current = null }, [imgLoaded])
+  // 封面高度会随图片加载/比例确定而变化 → 缓存作废重测
+  useEffect(() => {
+    coverZoneRef.current = null
+    geometrySigRef.current = ''
+  }, [phase])
 
   const tiltWrite = useMemo(() => rafThrottle((
     x: number,
@@ -122,7 +211,9 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
     if (entryTimerRef.current) { window.clearTimeout(entryTimerRef.current); entryTimerRef.current = null }
   }, [])
   const onCardPointerMove = useCallback((e: React.PointerEvent) => {
-    if (!motionOk || selectable || e.pointerType !== 'mouse') return
+    if (e.pointerType !== 'mouse') return
+    lastPointerRef.current = { x: e.clientX, y: e.clientY }
+    if (!motionOk || selectable) return
     const el = cardRef.current
     const zone = getCoverZone()
     if (!el || !zone) return
@@ -180,21 +271,28 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
     if (entryTimerRef.current) window.clearTimeout(entryTimerRef.current)
   }, [tiltWrite])
 
-  /** ── 视频悬停预览：延迟起播、静音、全局互斥（只在封面上触发）── */
+  /** ── 视频悬停预览：延迟起播、静音、全局互斥、指针停留才起播（只在封面上触发）── */
+  const previewEnterRef = useRef<{ x: number; y: number } | null>(null)
   const schedulePreview = useCallback(() => {
     if (!motionOk || !isVideo || selectable || previewBrokenRef.current) return
     if (!item.file_path) return
     if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current)
     previewTimerRef.current = window.setTimeout(() => {
       previewTimerRef.current = null
+      // 延迟到点时若指针已经横向掠过，就放弃解码：横扫一行卡片不该起播一排视频
+      const from = previewEnterRef.current
+      if (from && !previewWorthStarting(from.x, from.y, lastPointerRef.current.x, lastPointerRef.current.y)) return
       setPreviewing(true)
     }, PREVIEW_DELAY)
   }, [motionOk, isVideo, selectable, item.file_path])
   const onCoverPointerEnter = useCallback((e: React.PointerEvent) => {
     if (e.pointerType !== 'mouse') return
+    previewEnterRef.current = { x: e.clientX, y: e.clientY }
+    lastPointerRef.current = { x: e.clientX, y: e.clientY }
     schedulePreview()
   }, [schedulePreview])
   const onCoverPointerLeave = useCallback(() => {
+    previewEnterRef.current = null
     if (previewTimerRef.current) { window.clearTimeout(previewTimerRef.current); previewTimerRef.current = null }
     setPreviewing(false)
   }, [])
@@ -224,6 +322,13 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
     return undefined
   }, [item.image_width, item.image_height])
   const onClick = (e: React.MouseEvent) => {
+    // 被重定向到封面的点击（按下起手于按钮/勾选框）不当作封面点击，直接吞掉
+    if (pressFromControlRef.current) {
+      pressFromControlRef.current = false
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
     if (selectable) {
       e.preventDefault()
       e.stopPropagation()
@@ -273,7 +378,18 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
     }
   }, [])
   useEffect(() => {
+    const next = cover || item.file_path || ''
+    setImgSrc(prev => (prev === next ? prev : next))
+    setTriedFallback(false)
+    setImgFailed(false)
+    const known = coverStatus(next) === 'ok'
+    setLanded(known)
+    setLandedOnce(known)
+    setPlaceholderDone(known)
+  }, [item.id, cover, item.file_path])
+  useEffect(() => {
     setSizeOverride(null)
+    // 预览视频会自行加载元数据，但封面兜底地址（原文件）也可能很大 → 不再额外打 Range/HEAD
     const bytes = item.file_size || 0
     if (bytes > 0) return
     const url = item.file_path
@@ -304,46 +420,48 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
   }, [item.id, item.file_path, item.file_size])
   useEffect(() => {
     if (!mutationInFlightRef.current) {
-      setHeat(Number(item.heat_value ?? 0))
+      const next = Number(item.heat_value ?? 0)
+      dispHeatRef.current = next
+      heatCountTextRef.current = ''
+      setHeat(next)
     }
   }, [item.id, item.heat_value])
-  const onLike = async (e: React.MouseEvent) => {
-    e.stopPropagation()
-    const now = Date.now()
-    if (busy || (now - lastClickRef.current) < 420) return
-    lastClickRef.current = now
+  /**
+   * 串行提交热度队列：一次只发一个请求，保证响应顺序 = 点击顺序，
+   * 最后一个响应就是服务端真值（并发发送时响应可能乱序，显示值会跳）。
+   * 失败不再补发剩余队列，但保留乐观值（与旧行为一致，不回滚）。
+   */
+  const submitHeatQueue = useCallback(async () => {
+    if (heatFlushingRef.current) return
+    heatFlushingRef.current = true
     mutationInFlightRef.current = true
+    try {
+      while (heatQueueRef.current !== 0) {
+        const dir = heatQueueRef.current > 0 ? 1 : -1
+        heatQueueRef.current -= dir
+        const res = dir > 0 ? await likeMedia(item.id) : await dislikeMedia(item.id)
+        if (typeof res?.heat_value === 'number') setHeat(res.heat_value)
+      }
+    } catch {
+      heatQueueRef.current = 0
+    } finally {
+      heatFlushingRef.current = false
+      mutationInFlightRef.current = false
+    }
+  }, [item.id])
+  const onLike = (e: React.MouseEvent) => {
+    e.stopPropagation()
     setHeat(h => (Number.isFinite(h) ? h + 1 : 1))
-    setFlyKey(now)
-    setLiking(true)
-    try {
-      const res = await likeMedia(item.id)
-      if (typeof res?.heat_value === 'number') setHeat(res.heat_value)
-    } catch {
-      // 保持乐观更新，不回滚
-    } finally {
-      setLiking(false)
-      mutationInFlightRef.current = false
-    }
+    setFlyKey(k => (k ?? 0) + 1) // 自增而非 Date.now()：连点落在同一毫秒也要重放一次飞心动画
+    heatQueueRef.current += 1
+    void submitHeatQueue()
   }
-  const onDislike = async (e: React.MouseEvent) => {
+  const onDislike = (e: React.MouseEvent) => {
     e.stopPropagation()
-    const now = Date.now()
-    if (busy || (now - lastClickDownRef.current) < 420) return
-    lastClickDownRef.current = now
-    mutationInFlightRef.current = true
     setHeat(h => (Number.isFinite(h) ? h - 1 : -1))
-    setFlyDownKey(now)
-    setDisliking(true)
-    try {
-      const res = await dislikeMedia(item.id)
-      if (typeof res?.heat_value === 'number') setHeat(res.heat_value)
-    } catch {
-      // 保持乐观更新，不回滚
-    } finally {
-      setDisliking(false)
-      mutationInFlightRef.current = false
-    }
+    setFlyDownKey(k => (k ?? 0) + 1)
+    heatQueueRef.current -= 1
+    void submitHeatQueue()
   }
   const fmtHeat = (n?: number | null): string => {
     const v = Number(n || 0)
@@ -352,40 +470,58 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
     if (v >= 10_000) return `${(v/1000).toFixed(1)}k`
     return String(v)
   }
+  /**
+   * 热度数字的滚动：**直接写 DOM 文本**，不再每帧 setState。
+   * 旧实现 280ms 里以 60fps 触发 17 次整卡重渲染 —— 每次都要重算整棵子树、
+   * 重新 diff 全部标签/按钮，正是"鼠标在卡片间切换时特别卡"的一大来源。
+   * 中奖值用 ref 做插值起点，动画进行到一半再次点赞也不会跳变。
+   */
   useEffect(() => {
-    const from = dispHeat
+    const from = dispHeatRef.current
     const to = heat
-    const d = 280
-    if (heatAnimRef.current) {
+    const d = 300
+    if (heatAnimRef.current !== null) {
       try { cancelAnimationFrame(heatAnimRef.current) } catch {}
       heatAnimRef.current = null
     }
+    const write = (v: number) => {
+      dispHeatRef.current = v
+      const node = heatCountRef.current
+      const text = fmtHeat(v)
+      if (node && heatCountTextRef.current !== text) {
+        heatCountTextRef.current = text
+        node.textContent = text
+      }
+    }
+    setIsBump(true)
+    if (from === to) { write(to); return }
     const start = performance.now()
     const step = (ts: number) => {
       const p = Math.min((ts - start) / d, 1)
-      const eased = p < 0 ? 0 : (p * (2 - p))
-      const val = Math.round(from + (to - from) * eased)
-      setDispHeat(val)
-      if (p < 1) {
-        heatAnimRef.current = requestAnimationFrame(step)
-      } else {
-        heatAnimRef.current = null
-      }
+      const val = Math.round(from + (to - from) * (p * (2 - p)))
+      write(val)
+      heatAnimRef.current = p < 1 ? requestAnimationFrame(step) : null
     }
-    setHeatBumpKey(Date.now())
     heatAnimRef.current = requestAnimationFrame(step)
     return () => {
-      if (heatAnimRef.current) {
+      if (heatAnimRef.current !== null) {
         try { cancelAnimationFrame(heatAnimRef.current) } catch {}
         heatAnimRef.current = null
       }
     }
   }, [heat])
+  // 泡泡动画结束后再摘掉 class（同一个元素，不重挂载）
+  useEffect(() => {
+    if (!isBump) return
+    const t = window.setTimeout(() => setIsBump(false), 440)
+    return () => window.clearTimeout(t)
+  }, [isBump])
   return (
     <div
       className={`card${selected ? ' card-selected' : ''}${highlighted ? ' highlight-pulse' : ''}`}
       ref={cardRef}
       data-media-id={item.id}
+      onPointerDownCapture={onCardPointerDownCapture}
       onPointerMove={onCardPointerMove}
       onPointerEnter={onCardPointerEnter}
       onPointerLeave={onCardPointerLeave}
@@ -393,7 +529,7 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
       <div className="card-tilt">
       <div
         ref={coverRef}
-        className={`card-cover${imgLoaded ? ' loaded' : ''}${previewing ? ' previewing' : ''}`}
+        className={`card-cover${phase === 'landed' ? ' is-ready' : ''}${previewing ? ' previewing' : ''}`}
         onClick={onClick}
         onDoubleClick={onDoubleClick}
         onPointerEnter={onCoverPointerEnter}
@@ -415,28 +551,44 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
         {onLocate && (
           <button
             className="card-locate-btn"
-            onClick={(e) => { e.stopPropagation(); onLocate(item.id) }}
+            // 按下即定位：按钮很小（约 64×26），指针稍一飘动，click 就会被派发到共同祖先 .card-cover，
+            // 按钮的 onClick 根本收不到——定位没反应，却变成"点了封面"。所以动作放在 pointerdown 上。
+            onPointerDown={(e) => { if (e.button === 0) onLocate(item.id) }}
+            // 键盘（Enter/Space）激活时 detail 为 0，走 click；鼠标点击已在 pointerdown 处理过，不重复触发
+            onClick={(e) => { e.stopPropagation(); if (e.detail === 0) onLocate(item.id) }}
+            onDoubleClick={(e) => e.stopPropagation()}
             title="定位到最新排序"
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>
             <span>定位</span>
           </button>
         )}
-        {(!imgLoaded || imgFailed) && (
-          <div className="img-placeholder" style={{ ['--ph-img' as string]: `url("${cover}")` }} />
+        {showPlaceholder && (
+          <div
+            ref={placeholderRef}
+            className="img-placeholder"
+            style={{ ['--ph-img' as string]: `url("${imgSrc}")` }}
+          />
         )}
         <img
+          key={imgSrc}
           src={imgSrc}
           alt={item.title}
           loading={inView ? 'eager' : 'lazy'}
           decoding="async"
-          className={imgLoaded && inView ? 'img-loaded img-fade' : 'img-loading'}
+          className={phase === 'landed' ? (landed ? 'img-shown img-fade' : 'img-shown') : 'img-wait'}
           style={{ height: aspect ? '100%' as const : 'auto' }}
-          onLoad={() => { setImgFailed(false); setImgLoaded(true) }}
+          onLoad={() => {
+            setCoverStatus(imgSrc, 'ok')
+            setImgFailed(false)
+            setLanded(true)
+            setLandedOnce(true)
+          }}
           onError={() => {
-            if (!triedFallback && cover !== item.file_path) {
+            setCoverStatus(imgSrc, 'fail')
+            if (useFallback) {
               setTriedFallback(true)
-              setImgSrc(item.file_path)
+              setImgSrc(item.file_path || '')
             } else {
               setImgFailed(true)
             }
@@ -549,19 +701,18 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
               </svg>
             </span>
             <span
-              className={`heat-count${heatBumpKey ? ' bump' : ''}`}
-              key={heatBumpKey || undefined}
-              onAnimationEnd={() => setHeatBumpKey(null)}
+              ref={setHeatCountEl}
+              className={`heat-count${isBump ? ' bump' : ''}`}
+              onAnimationEnd={() => setIsBump(false)}
             >
-              {fmtHeat(dispHeat)}
+              {fmtHeat(dispHeatRef.current)}
             </span>
           </span>
           <button
-            className={`pill pill-dark clickable like-btn${liking ? ' disabled' : ''}`}
+            className="pill pill-dark clickable like-btn"
             onClick={onLike}
             title="好感度+1"
             aria-label="点赞"
-            disabled={busy}
           >
             <span style={{ display:'inline-flex', alignItems:'center', justifyContent:'center', width:18, height:18 }}>👍</span>
           </button>
@@ -577,11 +728,10 @@ function MediaCard({ item, index, onOpen, onOpenSystem, onLocate, highlighted, o
             </span>
           )}
           <button
-            className={`pill pill-dark clickable dislike-btn${disliking ? ' disabled' : ''}`}
+            className="pill pill-dark clickable dislike-btn"
             onClick={onDislike}
             title="好感度-1"
             aria-label="点踩"
-            disabled={busy}
           >
             <span style={{ display:'inline-flex', alignItems:'center', justifyContent:'center', width:18, height:18 }}>👎</span>
           </button>

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useMagnetic } from '../hooks/useMagnetic'
+import { useEffectsEnabled } from '../utils/effects'
+import { animateMediaChange } from '../utils/motion'
 
 type Props = {
   open: boolean
@@ -24,14 +26,14 @@ type Props = {
 
 export default function Lightbox({ open, onClose, onPrev, onNext, canPrev = true, canNext = true, children, footer, leftAside, rightAside, flipKey, ambientSrc, filmstrip, position }: Props) {
   const [closing, setClosing] = useState(false)
-  const [flipDir, setFlipDir] = useState<'in' | 'out' | null>(null)
+  const effects = useEffectsEnabled()
+  const mediaRef = useRef<HTMLDivElement | null>(null)
   const [ambientLayers, setAmbientLayers] = useState<Array<{ src: string; key: number }>>([])
   const [hintsVisible, setHintsVisible] = useState(true)
   const prevFlipKey = useRef(flipKey)
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const lastFocusedRef = useRef<HTMLElement | null>(null)
   const closeTimerRef = useRef<number | null>(null)
-  const flipTimerRef = useRef<number | null>(null)
   const hintsTimerRef = useRef<number | null>(null)
   const magnetClose = useMagnetic<HTMLButtonElement>(0.16, 54)
   const magnetPrev = useMagnetic<HTMLButtonElement>(0.16, 54)
@@ -43,16 +45,12 @@ export default function Lightbox({ open, onClose, onPrev, onNext, canPrev = true
   }, [open])
 
   useEffect(() => {
-    if (flipKey !== undefined && flipKey !== null && prevFlipKey.current !== undefined && prevFlipKey.current !== null && flipKey !== prevFlipKey.current) {
-      setFlipDir('out')
-      if (flipTimerRef.current) window.clearTimeout(flipTimerRef.current)
-      flipTimerRef.current = window.setTimeout(() => {
-        flipTimerRef.current = null
-        setFlipDir('in')
-      }, 250)
-    }
+    const changed = flipKey != null && prevFlipKey.current != null && flipKey !== prevFlipKey.current
     prevFlipKey.current = flipKey
-  }, [flipKey])
+    if (!open || !changed) return
+    const animation = animateMediaChange(mediaRef.current, effects)
+    return () => animation?.cancel()
+  }, [flipKey, open, effects])
 
   // 背景模糊层交叉淡入：只保留「上一张 + 当前」两层
   useEffect(() => {
@@ -68,7 +66,6 @@ export default function Lightbox({ open, onClose, onPrev, onNext, canPrev = true
 
   useEffect(() => () => {
     if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current)
-    if (flipTimerRef.current) window.clearTimeout(flipTimerRef.current)
     if (hintsTimerRef.current) window.clearTimeout(hintsTimerRef.current)
   }, [])
 
@@ -183,7 +180,7 @@ export default function Lightbox({ open, onClose, onPrev, onNext, canPrev = true
       >◀</button>
       <div className="lightbox-body anim-in" onClick={e => { if (e.target === e.currentTarget) handleClose(); e.stopPropagation() }}>
         {leftAside}
-        <div className={`lightbox-media${flipDir === 'in' ? ' flip-in' : ''}${flipDir === 'out' ? ' flip-out' : ''}`}>{children}</div>
+        <div className="lightbox-media" ref={mediaRef}>{children}</div>
         {rightAside}
         {footer}
       </div>

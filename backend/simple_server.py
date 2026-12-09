@@ -32,6 +32,62 @@ def to_url(p: str) -> str:
         p = p[1:]
     return '/api/static/' + p
 
+
+def filter_media_items(all_items, name_q='', min_heat=None, max_heat=None, min_duration_ms=None, max_duration_ms=None, min_size_bytes=None, max_size_bytes=None, model_ids=None, tag_ids=None):
+    """按筛选条件过滤 `get_all_files_with_relations()` 的结果（纯函数，便于单测）。
+
+    ⚠ name_q 只匹配**文件名**，绝不能加回 file_path：
+    file_path 形如 `data/good/<模特ID>/001/<UUID>.jpg`，含目录段，
+    搜 "001" 会把整个子目录的文件全捞出来（AGENTS.md 记录过：一次误命中 19543 个文件）。
+    file_name 是入库时生成的 UUID 哈希名，正常也匹配不到，仅在 original_file_name
+    缺失时作为回退 —— 与 backend/data/database.py 的 _build_file_filter_clauses 保持一致。
+
+    ⚠ 时长筛选同样只命中「确实探测到时长的媒体」：否则只填上限时，
+    图片/未探测到时长(None)会被 `None <= max` 放行混进来。
+
+    ⚠ 文件大小筛选同理：file_size 为 None（入库时源文件已不在、stat 失败）的媒体
+    不参与大小筛选，否则只填上限时会被放行，与主服务的 SQL 结果不一致。
+    """
+    name_q = (name_q or '').strip().lower()
+    mset = set(model_ids or [])
+    tset = set(tag_ids or [])
+    duration_filter_active = min_duration_ms is not None or max_duration_ms is not None
+    size_filter_active = min_size_bytes is not None or max_size_bytes is not None
+    filtered = []
+    for info in all_items:
+        f_info = info.get('file', {})
+        heat_val = f_info.get('heat_value') or 0
+        if min_heat is not None and heat_val < min_heat:
+            continue
+        if max_heat is not None and heat_val > max_heat:
+            continue
+        if duration_filter_active:
+            duration_val = f_info.get('duration_ms')
+            if duration_val is None:
+                continue
+            if min_duration_ms is not None and duration_val < min_duration_ms:
+                continue
+            if max_duration_ms is not None and duration_val > max_duration_ms:
+                continue
+        if size_filter_active:
+            size_val = f_info.get('file_size')
+            if size_val is None:
+                continue
+            if min_size_bytes is not None and size_val < min_size_bytes:
+                continue
+            if max_size_bytes is not None and size_val > max_size_bytes:
+                continue
+        if name_q:
+            title = (f_info.get('original_file_name') or f_info.get('file_name') or '').lower()
+            if name_q not in title:
+                continue
+        if mset and not any(m['id'] in mset for m in info.get('models', [])):
+            continue
+        if tset and not any(t['id'] in tset for t in info.get('tags', [])):
+            continue
+        filtered.append(info)
+    return filtered
+
 class Handler(BaseHTTPRequestHandler):
     def _send_json(self, obj, code=200):
         data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
@@ -74,27 +130,27 @@ class Handler(BaseHTTPRequestHandler):
                 max_heat_str = qs.get('max_heat', [''])[0]
                 min_heat = int(min_heat_str) if min_heat_str else None
                 max_heat = int(max_heat_str) if max_heat_str else None
+                min_duration_str = qs.get('min_duration_ms', [''])[0]
+                max_duration_str = qs.get('max_duration_ms', [''])[0]
+                min_duration_ms = int(min_duration_str) if min_duration_str else None
+                max_duration_ms = int(max_duration_str) if max_duration_str else None
+                min_size_str = qs.get('min_size_bytes', [''])[0]
+                max_size_str = qs.get('max_size_bytes', [''])[0]
+                min_size_bytes = int(min_size_str) if min_size_str else None
+                max_size_bytes = int(max_size_str) if max_size_str else None
                 all_items = _db().get_all_files_with_relations()
-                filtered = []
-                for info in all_items:
-                    models = info.get('models', [])
-                    tags = info.get('tags', [])
-                    f_info = info.get('file', {})
-                    heat_val = f_info.get('heat_value') or 0
-                    if min_heat is not None and heat_val < min_heat:
-                        continue
-                    if max_heat is not None and heat_val > max_heat:
-                        continue
-                    if name_q:
-                        title = (info.get('file', {}).get('original_file_name') or info.get('file', {}).get('file_name') or '').lower()
-                        path_s = (info.get('file', {}).get('file_path') or '').lower()
-                        if (name_q not in title) and (name_q not in path_s):
-                            continue
-                    if mset and not any(m['id'] in mset for m in models):
-                        continue
-                    if tset and not any(t['id'] in tset for t in tags):
-                        continue
-                    filtered.append(info)
+                filtered = filter_media_items(
+                    all_items,
+                    name_q=name_q,
+                    min_heat=min_heat,
+                    max_heat=max_heat,
+                    min_duration_ms=min_duration_ms,
+                    max_duration_ms=max_duration_ms,
+                    min_size_bytes=min_size_bytes,
+                    max_size_bytes=max_size_bytes,
+                    model_ids=mset,
+                    tag_ids=tset,
+                )
                 start = max((page - 1) * page_size, 0)
                 end = start + page_size
                 slice_items = filtered[start:end]
@@ -106,6 +162,7 @@ class Handler(BaseHTTPRequestHandler):
                         'title': f.get('original_file_name') or f.get('file_name') or f.get('id'),
                         'file_path': to_url(f.get('file_path', '')),
                         'file_type': f.get('file_type') or 'unknown',
+                        'file_size': f.get('file_size'),
                         'thumbnail_path': to_url(f.get('thumbnail_path', '')) if f.get('thumbnail_path') else None,
                         'image_width': f.get('image_width'),
                         'image_height': f.get('image_height'),

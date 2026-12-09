@@ -40,6 +40,99 @@ except Exception:  # pragma: no cover - 仅在旧式 data.* 导入路径下触�
     )
 
 
+# 按 seed 的确定性洗牌表达式（mod 2^31 的奇乘数双射，两轮混合）。
+# 三个必须同时成立的性质：
+#   1. 乘数必须是**奇数** —— 奇数在 mod 2^n 下可逆，于是 rowid→key 是双射，
+#      不同 rowid 永不碰撞，翻页不会重复或漏项（分页正确性的前提）。
+#   2. seed 必须参与**乘法** —— 只给 key 加一个常数不改变排序结果（排序只看相对大小），
+#      那样"换一批"会彻底失效。这个坑踩过一次，测试 test_different_seeds_* 锁死它。
+#   3. 两轮之间取模 2^31 —— 让第二次乘法留在 int64 内：
+#      (2^31-1) * 2654435761 ≈ 5.7e18 < 9.2e18。同理 rowid 安全上界约 4.3e9 行。
+# 用 f.rowid 而不是 f.id：SQLite 没有 md5 内建函数，而 id 是 UUID 文本，
+# 逐行在 Python 里哈希正是要被替换掉的那件事。
+# rowid 理论上会被 VACUUM 重排，但那只会导致"换个随机顺序"，对随机浏览无影响。
+_SHUFFLE_MOD = 1 << 31
+SEEDED_SHUFFLE_KEY_SQL = (
+    '(((f.rowid * ?) % ' + str(_SHUFFLE_MOD) + ') * 2654435761 % ' + str(_SHUFFLE_MOD) + ')'
+)
+
+
+def _seed_to_int(seed):
+    """把 seed 规整成 [0, 2**32) 的整数。
+
+    App 端 seed 是 YYYYMMDD 或「毫秒时间戳 + 随机数」；非数字 seed 退回字符串哈希，
+    保证任何输入都是确定性的（同 seed 必然同顺序）。
+    """
+    if isinstance(seed, bool):  # bool 是 int 的子类，单独挡掉避免 True/False 变成 1/0
+        seed = str(seed)
+    try:
+        return int(seed) % (1 << 32)
+    except (TypeError, ValueError):
+        return int(hashlib.md5(str(seed).encode('utf-8')).hexdigest()[:8], 16)
+
+
+def _seed_to_multiplier(seed):
+    """把 seed 变成 mod 2^31 的**奇数**乘数（奇数才能保证双射，见上方说明）。"""
+    return (_seed_to_int(seed) % (_SHUFFLE_MOD - 1)) | 1
+
+
+# ── 文件名全文检索（FTS5 + trigram）────────────────────────────────────────
+# 文件名搜索原来是 `LOWER(COALESCE(...)) LIKE '%q%'`，B-tree 索引对前置通配符
+# 完全无效，只能把 20 万行的 original_file_name 全读一遍；实测 tmpfs 纯 CPU 0.08s，
+# 走 drvfs 时 2.8s（受 I/O 支配）。FTS5 的 trigram 分词器支持直接用索引回答
+# `LIKE '%子串%'`，实测 0.0002s（约 400 倍），同为子串语义、大小写不敏感行为一致。
+_FTS_AVAILABLE_CACHE = None
+
+# trigram 分词器按 3 个字符切分，**短于 3 个字符的查询用不了索引**，
+# 会退化成整表扫描 FTS 表——实测比原来的 LIKE 还慢（中文两字词尤其明显）：
+#   查询     长度   FTS       LIKE
+#   自拍      2    0.059s    0.018s   <- FTS 慢 3 倍
+#   婚纱      2    0.053s    0.020s   <- FTS 慢 2.6 倍
+#   azami    5    0.0001s   0.077s
+#   aza      3    0.0001s   0.076s
+# 所以短查询必须继续走 LIKE。（"IMG" 这类 3 字符查询 FTS 约 1.6ms、LIKE 约 0.3ms，
+# 差异只在毫秒级，不构成问题。）
+FTS_MIN_QUERY_CHARS = 3
+
+
+def _probe_fts5_trigram():
+    """探测当前 sqlite3 是否支持 FTS5 + trigram 分词器。"""
+    try:
+        conn = sqlite3.connect(':memory:')
+        try:
+            conn.execute("CREATE VIRTUAL TABLE _cw_probe USING fts5(a, tokenize='trigram')")
+            conn.execute('DROP TABLE _cw_probe')
+            return True
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def fts_search_available():
+    """FTS5+trigram 是否可用（进程内缓存一次）。不可用时搜索自动退回 LIKE。"""
+    global _FTS_AVAILABLE_CACHE
+    if _FTS_AVAILABLE_CACHE is None:
+        _FTS_AVAILABLE_CACHE = _probe_fts5_trigram()
+    return _FTS_AVAILABLE_CACHE
+
+
+# 标签筛选走"从标签侧驱动"的文件数上限阈值（实测标定，勿凭感觉改）。
+#
+# 两种形状的实测对比（本机 20.2 万行、tmpfs 纯 CPU，取 3 次最小值）：
+#   标签命中数     逐行 EXISTS(现状)   从标签侧驱动
+#   152,866          0.165s             0.377s   <- 现状更快
+#    38,303          0.147s             0.077s
+#    10,123          0.156s             0.019s
+#     1,475          0.156s             0.003s
+#       253          0.152s             0.0003s
+# 原因：逐行 EXISTS 的成本与标签选择性无关（始终全表扫 20 万行），
+# 从标签侧驱动的成本与命中数成正比。交叉点约在 6~7 万，取 5 万留出余量。
+# 估计值由 tags.file_count（直接∪继承的有效计数，写路径增量维护）得出，是个上界：
+# 估大只会退回慢形状，**永远不会影响结果正确性**（两种形状返回同一批 id）。
+TAG_DRIVE_FROM_TAG_MAX_FILES = 50_000
+
+
 def compute_md5(file_path):
     """分块计算文件 MD5(4096 字节),返回 hexdigest。
 
@@ -116,7 +209,116 @@ except Exception:
 
 class Database:
     """SQLite数据库管理类"""
-    
+
+    # 架构版本号：改动表结构时 +1，并在 _init_schema 中补上对应的迁移步骤。
+    # 存在的意义：
+    #   1. 启动时用 PRAGMA user_version 判断是否需要跑那 20+ 条 ALTER 嗅探与破坏性重建判断，
+    #      而不是每次开机都靠"猜表结构"；
+    #   2. 让迁移具备明确的版本语义，失败时用户 version 不会前进，下次启动会重试而不是带病运行。
+    # user_version == 0 表示老库（含 20 万行线上库的现状），仍会完整跑一遍历史嗅探逻辑。
+    SCHEMA_VERSION = 2
+
+    # _init_schema 结束时必须存在的表。缺任何一个都说明迁移被中断或库损坏，
+    # 此时必须显式报错让服务起不来，而不是让一个半成品库继续对外服务。
+    # 注意：access_password 由 _init_access_password 在本方法之后创建，故不在此列。
+    _REQUIRED_TABLES = (
+        'models', 'tags', 'files', 'file_models', 'file_tags', 'model_tags',
+        'model_types', 'tag_categories', 'app_settings',
+        'image_presets', 'video_presets', 'true_random_cache',
+    )
+
+    @staticmethod
+    def _read_user_version(cursor) -> int:
+        """读取 PRAGMA user_version（老库返回 0）。探测失败按 0 处理，宁可多跑一次迁移。"""
+        try:
+            row = cursor.execute('PRAGMA user_version').fetchone()
+            return int(row[0]) if row else 0
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _set_user_version(cursor, version: int) -> None:
+        # PRAGMA 不支持参数占位符；version 只来自内部整数常量，不存在注入面。
+        cursor.execute(f'PRAGMA user_version = {int(version)}')
+
+    def _verify_schema(self, cursor):
+        """迁移后校验必需表是否齐全；缺失即抛错，绝不提交半成品结构。"""
+        names = {r[0] for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        missing = [t for t in self._REQUIRED_TABLES if t not in names]
+        if missing:
+            raise RuntimeError('数据库结构校验失败，缺少表: ' + ', '.join(missing))
+
+    def rebuild_search_index(self):
+        """强制重建文件名检索索引。
+
+        启动时只做廉价的"文档数是否一致"检查（rebuild 20 万行约 0.8s，不能每次开机都跑），
+        所以它能自愈"索引被删空/多出条目"，但自愈不了"条数相同而内容错位"。
+        需要深修复时调用本方法（或直接删掉 files_fts 让下次启动重建）。
+        """
+        if not self._search_index_ready:
+            return False
+        conn = self.get_connection()
+        try:
+            conn.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')")
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+
+    def _ensure_search_index(self, cursor):
+        """建/补齐文件名全文检索索引，返回本库是否真的可用。
+
+        - `search_name` 是 VIRTUAL 生成列（= COALESCE(NULLIF(original_file_name,''), file_name)），
+          与 _build_file_filter_clauses 的搜索口径**完全一致**，所以索引里不可能混进
+          目录段（file_path）或本不该匹配的 UUID 名。
+          ALTER TABLE 加 VIRTUAL 生成列是纯元数据操作，20 万行表也是瞬时的。
+        - files_fts 是外部内容表（content='files'），用 trigram 分词器回答 LIKE '%子串%'。
+        - 三个触发器保证**任何**写入方都不会让索引漂移 —— 包括 main.py 里的裸 SQL、
+          以及以后新加的写路径，不依赖某个人记得去改 Python 代码。
+        - 回填只在计数不一致时做（rebuild 20 万行约 0.8s，不能每次启动都跑）。
+        - 不支持 FTS5/trigram 时整体跳过：不建表、不加列，搜索自动退回 LIKE。
+        """
+        if not fts_search_available():
+            return False
+        # 注意：PRAGMA table_info **不返回生成列**，检测 search_name 必须用 table_xinfo，
+        # 否则每次启动都会重复 ALTER 并抛 duplicate column name。
+        cols = [r[1] for r in cursor.execute('PRAGMA table_xinfo(files)').fetchall()]
+        if 'search_name' not in cols:
+            cursor.execute(
+                "ALTER TABLE files ADD COLUMN search_name TEXT "
+                "GENERATED ALWAYS AS (COALESCE(NULLIF(original_file_name, ''), file_name)) VIRTUAL"
+            )
+        # 外部内容表的 COUNT(*) 数的是**内容表**（files），不是索引里的文档数：
+        # 实测索引为空时它依然返回 files 的行数。所以绝不能用计数来判断索引是否需要回填
+        # （踩过：计数"相等"、索引其实是空的，搜索结果全空）。改为看这个表此前是否存在。
+        existed = cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='files_fts'"
+        ).fetchone() is not None
+        cursor.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5("
+            "search_name, content='files', content_rowid='rowid', tokenize='trigram')"
+        )
+        cursor.execute('''CREATE TRIGGER IF NOT EXISTS files_fts_ai AFTER INSERT ON files BEGIN
+            INSERT INTO files_fts(rowid, search_name) VALUES (new.rowid, new.search_name);
+        END''')
+        cursor.execute('''CREATE TRIGGER IF NOT EXISTS files_fts_ad AFTER DELETE ON files BEGIN
+            INSERT INTO files_fts(files_fts, rowid, search_name)
+            VALUES ('delete', old.rowid, old.search_name);
+        END''')
+        cursor.execute('''CREATE TRIGGER IF NOT EXISTS files_fts_au AFTER UPDATE ON files BEGIN
+            INSERT INTO files_fts(files_fts, rowid, search_name)
+            VALUES ('delete', old.rowid, old.search_name);
+            INSERT INTO files_fts(rowid, search_name) VALUES (new.rowid, new.search_name);
+        END''')
+        try:
+            if not existed:
+                # 首次创建（或索引表被删后重建）必须回填，否则索引是空的、搜索什么都查不到。
+                cursor.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')")
+        except Exception:
+            # 回填失败不能让整个启动失败（搜索退回 LIKE 仍可用），但要让标志位说真话
+            return False
+        return True
+
     def __init__(self, db_path=None, background_count_repair=True):
         if db_path is None:
             env_db = os.environ.get('CW_DB_PATH')
@@ -128,6 +330,8 @@ class Database:
         # 确保数据库目录存在
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
         self._needs_tag_count_recalc = False
+        # 本库的文件名全文检索索引是否可用（由 _ensure_search_index 在 init 时确定）
+        self._search_index_ready = False
         self._access_password_cache = (None, 0.0)
         self._true_random_count_cache = (None, 0.0)
         self._true_random_enabled_cache = (None, 0.0)
@@ -223,10 +427,21 @@ class Database:
         return uuid.uuid4().hex
     
     def init_database(self):
-        """初始化数据库表结构（两段连接均 try/finally 保证异常时关闭）"""
+        """初始化数据库表结构（两段连接均 try/finally 保证异常时关闭）
+
+        迁移失败时显式 rollback 再抛出。_init_schema 的 DDL 跑在显式 BEGIN IMMEDIATE 事务里，
+        所以这里的回滚是真实有效的（没有事务时 DROP TABLE 会自动提交，回滚是空操作）。
+        异常继续向上抛，让服务启动直接失败并暴露原因，而不是带着半成品结构对外服务。
+        """
         conn = self.get_connection()
         try:
             self._init_schema(conn)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass  # 连接已失效时回滚无意义，保留原始异常
+            raise
         finally:
             conn.close()
         conn = self.get_connection()
@@ -236,13 +451,35 @@ class Database:
             conn.close()
 
     def _init_schema(self, conn):
-        """建表 + 迁移（连接由调用方关闭）"""
+        """建表 + 迁移（连接由调用方关闭）
+
+        事务策略（重要，勿回退）：
+        - 用显式 BEGIN IMMEDIATE 包住整个建表/迁移过程。SQLite 的 DDL 只有在事务内才可回滚；
+          没有事务时 DROP TABLE 会立即自动提交，此时 rollback() 是空操作 —— 迁移中途失败会留下
+          "旧表已删、新表没换名"的库，而下次启动 CREATE TABLE IF NOT EXISTS 会建出一张空表，
+          触发条件（老列）又已消失，等于静默丢数据。
+        - 失败必须 rollback + 向上抛（见 init_database）。旧代码是 `except Exception: pass` 之后
+          继续往下走到 commit，会把半成品结构提交进库。
+        - foreign_keys 必须在 BEGIN 之前关闭：该 PRAGMA 在事务内是空操作，而重建表(DROP + RENAME)
+          正是 SQLite 官方推荐的"先关外键再重建"流程。
+        - 迁移前强制备份，备份失败即中止（见 _backup_db_file）。
+        """
+        conn.isolation_level = None  # 事务边界完全由本方法/init_database 显式控制
         cursor = conn.cursor()
         # WAL 模式：读写不互锁，避免多连接写锁竞争（设置持久化到数据库文件，后续连接自动生效）
+        # 注意：journal_mode 不能在事务内切换，必须先于 BEGIN 执行。
         cursor.execute('PRAGMA journal_mode = WAL')
-        
-        # 检查是否需要迁移数据库
-        self._migrate_database_if_needed(cursor)
+        version = self._read_user_version(cursor)
+        needs_migration = version < self.SCHEMA_VERSION
+        if needs_migration:
+            # 备份必须在 BEGIN 之前：事务内复制出来的 .db 不含 -wal，不是一致快照。
+            self._backup_db_file()
+        cursor.execute('PRAGMA foreign_keys = OFF')
+        cursor.execute('BEGIN IMMEDIATE')
+
+        if needs_migration:
+            # 检查是否需要迁移数据库（老的 INTEGER 主键 -> GUID）
+            self._migrate_database_if_needed(cursor)
         
         # 创建模特表（preview_image_path 实际存储 base64 编码的图片数据，非文件路径）
         cursor.execute('''
@@ -453,24 +690,20 @@ class Database:
             pass
         
         # 迁移：移除 recommend_value 字段（如果存在）
-        try:
-            cursor.execute("PRAGMA table_info(files)")
-            columns = [col[1] for col in cursor.fetchall()]
-            if 'recommend_value' in columns:
-                self._migrate_remove_recommend_value(cursor)
-        except Exception:
-            pass
+        # 破坏性重建：异常必须向上抛给 _init_schema / init_database 回滚，
+        # 绝不允许"吞掉异常再走到 commit"——那会把半成品结构提交进库。
+        cursor.execute("PRAGMA table_info(files)")
+        columns = [col[1] for col in cursor.fetchall()]
+        if 'recommend_value' in columns:
+            self._migrate_remove_recommend_value(cursor)
         
         # 迁移：移除image_data字段，添加md5字段（如果image_data存在）
-        try:
-            cursor.execute("PRAGMA table_info(files)")
-            columns = [col[1] for col in cursor.fetchall()]
-            if 'image_data' in columns:
-                # 如果存在image_data字段，需要迁移
-                # SQLite不支持直接删除列，需要重建表
-                self._migrate_remove_image_data(cursor)
-        except Exception:
-            pass
+        cursor.execute("PRAGMA table_info(files)")
+        columns = [col[1] for col in cursor.fetchall()]
+        if 'image_data' in columns:
+            # 如果存在image_data字段，需要迁移
+            # SQLite不支持直接删除列，需要重建表
+            self._migrate_remove_image_data(cursor)
         
         # 创建文件和模特关联表（一对多）
         cursor.execute('''
@@ -570,8 +803,16 @@ class Database:
         self._ensure_preset_tables(cursor)
         self._ensure_true_random_cache_tables(cursor)
         self._ensure_app_settings_table(cursor)
-        
+
+        # 文件名全文检索索引（可选能力：不支持 FTS5 时自动退回 LIKE）
+        self._search_index_ready = self._ensure_search_index(cursor)
+
+        if needs_migration:
+            # 先校验再打版本号：校验不过就不提交，老库保持原样并在下次启动重试。
+            self._verify_schema(cursor)
+            self._set_user_version(cursor, self.SCHEMA_VERSION)
         conn.commit()
+        cursor.execute('PRAGMA foreign_keys = ON')
 
     def _init_access_password(self, conn):
         """访问密码表 + 静态密码覆盖（连接由调用方关闭）"""
@@ -602,8 +843,12 @@ class Database:
         self._access_password_cache = (None, 0.0)
 
     def _migrate_database_if_needed(self, cursor):
-        """迁移数据库：将INTEGER ID转换为GUID"""
-        # 检查是否已经迁移过（通过检查models表的id字段类型）
+        """迁移数据库：将INTEGER ID转换为GUID
+
+        只吞"探测阶段"的异常（表不存在等属于正常情况）；_perform_migration 自身的失败必须
+        向上抛，交由 _init_schema / init_database 统一回滚 —— 否则半迁移状态会被后续 commit 固化。
+        """
+        do_migrate = False
         try:
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='models'")
             if cursor.fetchone():
@@ -612,22 +857,28 @@ class Database:
                 # 如果表存在且id字段是INTEGER类型，需要迁移
                 if columns:
                     id_column = next((col for col in columns if col[1] == 'id'), None)
-                    if id_column and id_column[2].upper() == 'INTEGER':
-                        self._perform_migration(cursor)
-        except Exception as e:
-            # 表不存在或出错，不需要迁移
-            pass
+                    if id_column and (id_column[2] or '').upper() == 'INTEGER':
+                        do_migrate = True
+        except Exception:
+            # 表不存在或探测出错，按"不需要迁移"处理
+            do_migrate = False
+        if do_migrate:
+            self._perform_migration(cursor)
     
     def _backup_db_file(self):
-        """迁移前备份数据库文件，防止迁移中途失败导致数据损坏。"""
-        try:
-            import shutil
-            if self.db_path and os.path.isfile(self.db_path):
-                backup_path = self.db_path + '.bak'
-                shutil.copy2(self.db_path, backup_path)
-                print(f"[database] 迁移前已备份数据库 -> {backup_path}")
-        except Exception as e:
-            print(f"[database] 数据库备份失败（继续迁移）: {e}")
+        """迁移前备份数据库文件，防止迁移中途失败导致数据损坏。
+
+        返回备份路径。备份失败直接抛错中止迁移：没有可回退的副本就做破坏性重建，
+        等于拿整个库赌博（旧实现在这里只 print 一行然后继续迁移）。
+        调用点固定在 BEGIN 之前，保证复制到的是不含未提交 WAL 的一致快照。
+        """
+        import shutil
+        if not (self.db_path and os.path.isfile(self.db_path)):
+            return None
+        backup_path = self.db_path + '.bak'
+        shutil.copy2(self.db_path, backup_path)
+        print(f"[database] 迁移前已备份数据库 -> {backup_path}")
+        return backup_path
 
     def _ensure_new_table_columns(self, cursor, old_table, new_table, exclude_cols=()):
         """读取旧表实际列，给新表 ALTER TABLE 补齐缺失列，防止迁移丢列。"""
@@ -662,10 +913,13 @@ class Database:
             cursor.execute(insert_sql, vals)
 
     def _migrate_remove_image_data(self, cursor):
-        """迁移数据库：移除image_data字段，添加md5字段"""
+        """迁移数据库：移除image_data字段，添加md5字段
+
+        备份由 _init_schema 在 BEGIN 之前统一完成；本方法整体运行在事务内，
+        出错即抛出交由调用方回滚，不再自行吞异常。
+        """
         try:
-            self._backup_db_file()
-            # 禁用外键检查（SQLite默认可能未启用，但为了安全起见）
+            # 外键开关在事务内是空操作，真正的关闭由 _init_schema 在 BEGIN 之前完成
             cursor.execute('PRAGMA foreign_keys = OFF')
 
             # 创建新表（不包含image_data字段，包含md5字段）
@@ -701,9 +955,12 @@ class Database:
             raise Exception(f"移除image_data字段迁移失败: {str(e)}")
     
     def _perform_migration(self, cursor):
-        """执行数据库迁移：将INTEGER ID转换为GUID"""
+        """执行数据库迁移：将INTEGER ID转换为GUID
+
+        备份由 _init_schema 在 BEGIN 之前统一完成；本方法整体运行在事务内，
+        任何一步失败都会被外层回滚，不会留下半迁移状态。
+        """
         try:
-            self._backup_db_file()
             # 创建新表
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS models_new (
@@ -847,7 +1104,7 @@ class Database:
             cursor.execute('ALTER TABLE file_tags_new RENAME TO file_tags')
             cursor.execute('ALTER TABLE model_tags_new RENAME TO model_tags')
         except Exception as e:
-            # 迁移失败，回滚（SQLite会自动回滚未提交的事务）
+            # 回滚由 _init_schema / init_database 统一执行（本方法运行在其显式事务内）
             raise Exception(f"数据库迁移失败: {str(e)}")
 
     def _ensure_preset_tables(self, cursor):
@@ -1233,6 +1490,22 @@ class Database:
     def get_active_models(self):
         return self._query('SELECT * FROM models WHERE is_active = 1 ORDER BY sort_order, name')
     
+    def get_all_models_with_type(self):
+        """带分类名的全部模特（桌面端"模特管理"列表用：显示分类、按分类排序）。
+
+        排序与 get_all_models() 完全一致，只多一列 model_type_name；不动
+        get_all_models() 是因为 Web 端 /api/models 也走那条路径。
+        """
+        return self._query('''
+            SELECT m.*, COALESCE(fm.cnt, 0) AS file_count, mt.name AS model_type_name
+            FROM models m
+            LEFT JOIN (
+                SELECT model_id, COUNT(*) AS cnt FROM file_models GROUP BY model_id
+            ) fm ON m.id = fm.model_id
+            LEFT JOIN model_types mt ON mt.id = m.model_type_id
+            ORDER BY m.sort_order, m.name
+        ''')
+    
     def get_model(self, model_id):
         """获取单个模特"""
         conn = self.get_connection()
@@ -1293,17 +1566,66 @@ class Database:
             return True
     
     def swap_model_order(self, model_id1, model_id2):
-        """交换两个模特的排序"""
+        """交换两个模特的排序。
+
+        陷阱（真出现过）：两个模特的 sort_order **相同**时，交换就是拿同一个值互相覆盖 ——
+        SQL 执行成功、返回 True，但顺序一点没变。用户在界面上看到的是"按了上移，选中项
+        闪一下又回去了"。所以先补一道归一化，保证全表的 sort_order 唯一。
+        """
         with self.transaction() as conn:
             cursor = conn.cursor()
             now = datetime.now().isoformat()
             cursor.execute('SELECT sort_order FROM models WHERE id = ?', (model_id1,))
-            order1 = cursor.fetchone()['sort_order']
+            row1 = cursor.fetchone()
             cursor.execute('SELECT sort_order FROM models WHERE id = ?', (model_id2,))
-            order2 = cursor.fetchone()['sort_order']
+            row2 = cursor.fetchone()
+            if not row1 or not row2:
+                return False
+            order1, order2 = row1['sort_order'], row2['sort_order']
+            if order1 == order2:
+                self._normalize_model_sort_orders(conn, now)
+                cursor.execute(
+                    'SELECT id, sort_order FROM models ORDER BY sort_order, name, id'
+                )
+                rows = cursor.fetchall()
+                current_ids = [r['id'] for r in rows]
+                order1 = current_ids.index(model_id1) + 1
+                order2 = current_ids.index(model_id2) + 1
             cursor.execute('UPDATE models SET sort_order = ?, updated_at = ? WHERE id = ?', (order2, now, model_id1))
             cursor.execute('UPDATE models SET sort_order = ?, updated_at = ? WHERE id = ?', (order1, now, model_id2))
             return True
+    
+    def _normalize_model_sort_orders(self, conn, now):
+        """把 models.sort_order 重写成 1..N（按现有顺序：sort_order, name）—— 只清重复值。
+
+        调用方必须已经开好事务：这里只是补一个"顺序有确定含义"的前提。
+        """
+        cursor = conn.cursor()
+        cursor.execute('SELECT id FROM models ORDER BY sort_order, name, id')
+        cursor.executemany(
+            'UPDATE models SET sort_order = ?, updated_at = ? WHERE id = ?',
+            [(order, now, row['id']) for order, row in enumerate(cursor.fetchall(), start=1)],
+        )
+        return cursor.rowcount
+    
+    def reorder_models_by_type(self, model_ids):
+        """把 models.sort_order 按给定顺序整体重写（分类排序用），返回更新行数。
+
+        调用方负责决定顺序（见 main.py 的 build_model_type_sort_key），这里只落库：
+        一次事务 + executemany，避免 N 个模特写 N 次事务。因为写入的是**显式顺序**，
+        同时把 id 集合收窄在传入范围内，重复执行结果稳定（幂等）。
+        """
+        ids = [mid for mid in (model_ids or []) if mid]
+        if not ids:
+            return 0
+        now = datetime.now().isoformat()
+        with self.transaction() as conn:
+            cursor = conn.cursor()
+            cursor.executemany(
+                'UPDATE models SET sort_order = ?, updated_at = ? WHERE id = ?',
+                [(order, now, mid) for order, mid in enumerate(ids, start=1)],
+            )
+            return cursor.rowcount
     
     def delete_model(self, model_id):
         """删除模特（会自动删除关联关系）"""
@@ -1724,21 +2046,35 @@ class Database:
         return True
     
     def swap_tag_order(self, tag_id1, tag_id2):
-        """交换两个标签的排序"""
+        """交换两个标签的排序（sort_order 重复时会先归一化，原因同 swap_model_order）"""
         conn = self.get_connection()
-        cursor = conn.cursor()
-        now = datetime.now().isoformat()
-        # 获取两个标签的当前排序
-        cursor.execute('SELECT sort_order FROM tags WHERE id = ?', (tag_id1,))
-        order1 = cursor.fetchone()['sort_order']
-        cursor.execute('SELECT sort_order FROM tags WHERE id = ?', (tag_id2,))
-        order2 = cursor.fetchone()['sort_order']
-        # 交换排序
-        cursor.execute('UPDATE tags SET sort_order = ?, updated_at = ? WHERE id = ?', (order2, now, tag_id1))
-        cursor.execute('UPDATE tags SET sort_order = ?, updated_at = ? WHERE id = ?', (order1, now, tag_id2))
-        conn.commit()
-        conn.close()
-        return True
+        try:
+            cursor = conn.cursor()
+            now = datetime.now().isoformat()
+            # 获取两个标签的当前排序
+            cursor.execute('SELECT sort_order FROM tags WHERE id = ?', (tag_id1,))
+            row1 = cursor.fetchone()
+            cursor.execute('SELECT sort_order FROM tags WHERE id = ?', (tag_id2,))
+            row2 = cursor.fetchone()
+            if not row1 or not row2:
+                return False
+            order1, order2 = row1['sort_order'], row2['sort_order']
+            if order1 == order2:
+                cursor.execute('SELECT id FROM tags ORDER BY sort_order, name, id')
+                current_ids = [r['id'] for r in cursor.fetchall()]
+                cursor.executemany(
+                    'UPDATE tags SET sort_order = ?, updated_at = ? WHERE id = ?',
+                    [(order, now, tag_id) for order, tag_id in enumerate(current_ids, start=1)],
+                )
+                order1 = current_ids.index(tag_id1) + 1
+                order2 = current_ids.index(tag_id2) + 1
+            # 交换排序
+            cursor.execute('UPDATE tags SET sort_order = ?, updated_at = ? WHERE id = ?', (order2, now, tag_id1))
+            cursor.execute('UPDATE tags SET sort_order = ?, updated_at = ? WHERE id = ?', (order1, now, tag_id2))
+            conn.commit()
+            return True
+        finally:
+            conn.close()
     
     def delete_tag(self, tag_id):
         """删除标签（会自动删除关联关系）"""
@@ -2596,7 +2932,31 @@ class Database:
         self._true_random_count_cache = (total, now + 2.0)
         return total
 
-    def _build_file_filter_clauses(self, model_ids=None, tag_ids=None, exclude_tag_ids=None, strict=True, min_heat=None, max_heat=None, name=None, media_kind=None):
+    def _tag_match_upper_bound(self, cursor, tag_ids, strict):
+        """用 tags.file_count 估算标签命中的文件数**上界**，用于挑查询形状。
+
+        file_count 是"直接关联 ∪ 通过模特继承"的有效计数（写路径增量维护，
+        启动还有兜底重算），所以：
+          - strict（每个标签都要命中）命中数 ≤ min(file_count)
+          - loose（任一命中）        命中数 ≤ sum(file_count)
+        两个都是上界，估大只会退回逐行 EXISTS 的慢形状，不影响结果。
+
+        标签 id 有不认识的（被删了/传错）时返回 None，让调用方走保守路径。
+        只读一次 tags 表（最多 114 行），成本可忽略。
+        """
+        ids = list(dict.fromkeys(tag_ids or []))
+        if not ids:
+            return None
+        placeholders = ','.join(['?'] * len(ids))
+        rows = cursor.execute(
+            f'SELECT id, file_count FROM tags WHERE id IN ({placeholders})', ids
+        ).fetchall()
+        counts = {r['id']: int(r['file_count'] or 0) for r in rows}
+        if len(counts) != len(ids):
+            return None
+        return min(counts.values()) if strict else sum(counts.values())
+
+    def _build_file_filter_clauses(self, model_ids=None, tag_ids=None, exclude_tag_ids=None, strict=True, min_heat=None, max_heat=None, min_duration_ms=None, max_duration_ms=None, min_size_bytes=None, max_size_bytes=None, name=None, media_kind=None, tag_estimate=None):
         """构建 files 筛选 WHERE 子句(列表)与参数,供分页查询和排位查询共用。
 
         - 传入 id 先去重,避免严格匹配 COUNT(DISTINCT ...) 因重复参数改变语义。
@@ -2609,13 +2969,22 @@ class Database:
         tids = list(dict.fromkeys(tag_ids or []))
         ex_tids = list(dict.fromkeys(exclude_tag_ids or []))
         if name:
-            q = f"%{str(name).strip().lower()}%"
-            where.append('('
-                         'LOWER(f.file_name) LIKE ? OR '
-                         'LOWER(IFNULL(f.original_file_name, "")) LIKE ? OR '
-                         'LOWER(f.file_path) LIKE ?'
-                         ')')
-            params.extend([q, q, q])
+            # 只按「文件名」匹配（不区分大小写），与卡片标题显示的名字保持一致：
+            # - original_file_name 是用户真正看得见的名字（卡片 title 取的就是它）；
+            # - file_name 是入库时生成的 UUID 哈希名（实测 20 万条无一例外），拿它匹配永远不可能命中；
+            # - file_path 含 data/good/<模特ID>/001 这类目录段，搜 "001" 会把整个子目录全部捞出来，
+            #   这正是"搜出来的东西不相关"的来源。
+            # 所以只匹配文件名，且在 original_file_name 缺失时回退到 file_name。
+            term = str(name).strip().lower()
+            q = f"%{term}%"
+            if self._search_index_ready and len(term) >= FTS_MIN_QUERY_CHARS:
+                # FTS5+trigram 直接回答 `LIKE '%子串%'`（走索引，不再全表读文件名）。
+                # search_name 生成列与下面的 LIKE 口径完全一致，所以匹配范围不变；
+                # 两者在真实库 88 个子串模式上做过等价性对拍（见 tests/test_fts_search.py）。
+                where.append('f.rowid IN (SELECT rowid FROM files_fts WHERE search_name LIKE ?)')
+            else:
+                where.append('LOWER(COALESCE(NULLIF(f.original_file_name, ""), f.file_name)) LIKE ?')
+            params.append(q)
         if media_kind in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO, MEDIA_KIND_AUDIO, MEDIA_KIND_UNKNOWN):
             if media_kind == MEDIA_KIND_UNKNOWN:
                 where.append('(f.media_kind = ? OR f.media_kind IS NULL)')
@@ -2628,6 +2997,29 @@ class Database:
         if max_heat is not None:
             where.append('f.heat_value <= ?')
             params.append(int(max_heat))
+        if min_duration_ms is not None or max_duration_ms is not None:
+            # 时长筛选只命中「确实探测到时长的媒体」。
+            # 必须有这一条：只填上限时，图片/未探测到时长(duration_ms IS NULL)会因
+            # NULL 比较结果为 NULL 而被放行（或 COALESCE 成 0 混进来），
+            # 用户按"时长 ≤ 30 秒"筛出来的会是一片图片。
+            where.append('f.duration_ms IS NOT NULL')
+        if min_duration_ms is not None:
+            where.append('f.duration_ms >= ?')
+            params.append(int(min_duration_ms))
+        if max_duration_ms is not None:
+            where.append('f.duration_ms <= ?')
+            params.append(int(max_duration_ms))
+        if min_size_bytes is not None or max_size_bytes is not None:
+            # 与时长同一道理：只填上限时，大小未知(file_size IS NULL，例如入库时源文件
+            # 已不存在、stat 失败)的媒体会因 NULL 比较结果不为真而被放行/或 COALESCE 成 0 混进来。
+            # 大小筛选只命中「确实知道大小」的媒体。
+            where.append('f.file_size IS NOT NULL')
+        if min_size_bytes is not None:
+            where.append('f.file_size >= ?')
+            params.append(int(min_size_bytes))
+        if max_size_bytes is not None:
+            where.append('f.file_size <= ?')
+            params.append(int(max_size_bytes))
         if mids:
             if strict:
                 placeholders = ','.join(['?'] * len(mids))
@@ -2646,7 +3038,34 @@ class Database:
                 where.append(f'EXISTS (SELECT 1 FROM file_models fm WHERE fm.file_id = f.id AND fm.model_id IN ({placeholders}))')
                 params.extend(mids)
         if tids:
-            if strict:
+            if tag_estimate is not None and tag_estimate <= TAG_DRIVE_FROM_TAG_MAX_FILES:
+                # 从标签侧驱动：先算出命中文件的 id 集合，再用 files 主键回表。
+                # 形状与上面的模特筛选完全一致（那也是 IN 子查询），
+                # 计划会变成 `SEARCH f USING COVERING INDEX ... (id=?)` —— 只碰命中的文件，
+                # 不再对全部 20 万行逐行跑相关子查询。
+                # 注意：(file_id, tag_id) 已由 UNION 去重，GROUP BY + COUNT(DISTINCT tag_id)
+                # 就是 strict 的"每个标签都必须命中（直标或继承）"语义。
+                placeholders = ','.join(['?'] * len(tids))
+                pairs = (
+                    f'SELECT file_id, tag_id FROM file_tags WHERE tag_id IN ({placeholders}) '
+                    f'UNION '
+                    f'SELECT fm.file_id AS file_id, mt.tag_id AS tag_id '
+                    f'FROM model_tags mt JOIN file_models fm ON fm.model_id = mt.model_id '
+                    f'WHERE mt.tag_id IN ({placeholders})'
+                )
+                if strict:
+                    where.append(
+                        f'f.id IN (SELECT file_id FROM ({pairs}) '
+                        f'GROUP BY file_id HAVING COUNT(DISTINCT tag_id) = ?)'
+                    )
+                    params.extend(tids)
+                    params.extend(tids)
+                    params.append(len(tids))
+                else:
+                    where.append(f'f.id IN (SELECT file_id FROM ({pairs}))')
+                    params.extend(tids)
+                    params.extend(tids)
+            elif strict:
                 for tid in tids:
                     where.append('('
                                  'EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id AND ft.tag_id = ?)' 
@@ -2689,7 +3108,7 @@ class Database:
                 row_map[r['id']] = dict(r)
         return [row_map[fid] for fid in file_ids if fid in row_map]
 
-    def query_files_with_filters(self, model_ids=None, tag_ids=None, exclude_tag_ids=None, strict=True, min_heat=None, max_heat=None, offset=0, limit=30, order='recent', seed=None, name=None, blacklist_cache_key=None, cursor=None, media_kind=None):
+    def query_files_with_filters(self, model_ids=None, tag_ids=None, exclude_tag_ids=None, strict=True, min_heat=None, max_heat=None, min_duration_ms=None, max_duration_ms=None, min_size_bytes=None, max_size_bytes=None, offset=0, limit=30, order='recent', seed=None, name=None, blacklist_cache_key=None, cursor=None, media_kind=None):
         """按筛选条件分页查询文件，支持严格/任意匹配与排序；当提供 seed 且 order=random 时，使用可复现的伪随机顺序
 
         cursor: 游标分页键（keyset），形如 "v1|v2|v3"，各段与 ORDER BY 列一一对应
@@ -2706,8 +3125,13 @@ class Database:
             strict=strict,
             min_heat=min_heat,
             max_heat=max_heat,
+            min_duration_ms=min_duration_ms,
+            max_duration_ms=max_duration_ms,
+            min_size_bytes=min_size_bytes,
+            max_size_bytes=max_size_bytes,
             name=name,
             media_kind=media_kind,
+            tag_estimate=self._tag_match_upper_bound(cur, tag_ids, strict),
         )
         if blacklist_cache_key:
             where.append('NOT EXISTS (SELECT 1 FROM true_random_cache trc WHERE trc.cache_key = ? AND trc.file_id = f.id)')
@@ -2765,28 +3189,19 @@ class Database:
         if where:
             sql += ' WHERE ' + ' AND '.join(where)
         if order in ('heat', 'heat_asc') and seed is not None:
-            # 只拉排序所需的 id + heat_value 两列,排序后再按 id 取回当前页完整行,
-            # 避免把全表所有列(含大字段)读进 Python。
-            sort_sql = sql.replace('SELECT f.*', 'SELECT f.id AS id, f.heat_value AS heat_value', 1)
-            cur.execute(sort_sql, params)
-            sort_rows = cur.fetchall()
-            def _k(row):
-                s = f"{seed}:{row['id'] or ''}"
-                h = hashlib.md5(s.encode('utf-8')).hexdigest()
-                rand_key = int(h[:8], 16)
-                hv = row['heat_value']
-                try:
-                    hvn = int(hv) if hv is not None else 0
-                except Exception:
-                    try:
-                        hvn = int(float(hv)) if hv is not None else 0
-                    except Exception:
-                        hvn = 0
-                # heat uses desc (-hvn), heat_asc uses asc (hvn)
-                val = -hvn if order == 'heat' else hvn
-                return (val, rand_key)
-            sort_rows.sort(key=_k)
-            selected_ids = [r['id'] for r in sort_rows[int(offset):int(offset)+int(limit)]]
+            # 把「热度排序 + 按 seed 洗牌」整体下推给 SQLite。
+            # 原来是把所有匹配行的 (id, heat_value) 拉进 Python，逐行算 MD5 再把全部行 sort 一遍；
+            # 带筛选时首屏缓存不生效，于是每次翻页都要重排整个结果集。现在排序在 C 层完成，
+            # 且 LIMIT/OFFSET 直接生效。同 seed + 同筛选条件仍然得到稳定的同一顺序。
+            direction = 'DESC' if order == 'heat' else 'ASC'
+            # 只把 id 送进排序器，再按 id 取回完整行。若直接 ORDER BY 后再 SELECT f.*，
+            # 排序器要搬运宽行 —— 实测带标签筛选(8 万命中)时那样比原来的 Python 排序还慢。
+            sort_sql = sql.replace('SELECT f.*', 'SELECT f.id AS id', 1) + (
+                f' ORDER BY COALESCE(f.heat_value, 0) {direction}, {SEEDED_SHUFFLE_KEY_SQL}, f.id'
+                ' LIMIT ? OFFSET ?'
+            )
+            cur.execute(sort_sql, params + [_seed_to_multiplier(seed), int(limit), int(offset)])
+            selected_ids = [r['id'] for r in cur.fetchall()]
             rows = self._get_rows_by_ids(cur, selected_ids)
             conn.close()
             return rows
@@ -2801,6 +3216,10 @@ class Database:
                 and media_kind is None
                 and min_heat is None
                 and max_heat is None
+                and min_duration_ms is None
+                and max_duration_ms is None
+                and min_size_bytes is None
+                and max_size_bytes is None
                 and seed is None
             ) else None
             if per_model_limit:
@@ -2829,15 +3248,19 @@ class Database:
                 conn.close()
                 return rows
             if seed is not None:
-                sort_sql = sql.replace('SELECT f.*', 'SELECT f.id AS id', 1)
-                cur.execute(sort_sql, params)
-                sort_rows = cur.fetchall()
-                def _key(row):
-                    s = f"{seed}:{row['id'] or ''}"
-                    h = hashlib.md5(s.encode('utf-8')).hexdigest()
-                    return int(h[:8], 16)
-                sort_rows.sort(key=_key)
-                selected_ids = [r['id'] for r in sort_rows[int(offset):int(offset)+int(limit)]]
+                # 「按 seed 洗牌」下推给 SQLite：原来是把所有匹配行的 id 拉进 Python、
+                # 逐行算 MD5 再整体 sort —— 带筛选时 server 的首屏缓存不生效，
+                # 于是无限滚动的每一页都要重排整个结果集。
+                # 同样两步走：先用 (洗牌键, id) 取出本页 id（窄载荷，可走 top-N 堆），
+                # 再按 id 取回完整行。同 seed + 同筛选条件仍然得到稳定的同一顺序。
+                # 洗牌键必须写在 ORDER BY 里，不能放进 SELECT：SELECT 子句在 WHERE 之前，
+                # 它带来的 `?` 会插到 WHERE 参数前面，导致所有筛选参数整体错位
+                # （测试 test_seed_still_respects_filters 锁死这一点）。
+                sort_sql = sql.replace('SELECT f.*', 'SELECT f.id AS id', 1) + (
+                    f' ORDER BY {SEEDED_SHUFFLE_KEY_SQL}, f.id LIMIT ? OFFSET ?'
+                )
+                cur.execute(sort_sql, params + [_seed_to_multiplier(seed), int(limit), int(offset)])
+                selected_ids = [r['id'] for r in cur.fetchall()]
                 rows = self._get_rows_by_ids(cur, selected_ids)
                 conn.close()
                 return rows
@@ -2873,7 +3296,7 @@ class Database:
         rows = [dict(r) for r in cur.fetchall()]
         conn.close()
         return rows
-    def get_file_rank(self, file_id, model_ids=None, tag_ids=None, exclude_tag_ids=None, strict=True, min_heat=None, max_heat=None, name=None, order='recent', media_kind=None):
+    def get_file_rank(self, file_id, model_ids=None, tag_ids=None, exclude_tag_ids=None, strict=True, min_heat=None, max_heat=None, min_duration_ms=None, max_duration_ms=None, min_size_bytes=None, max_size_bytes=None, name=None, order='recent', media_kind=None):
         """返回文件在给定筛选+排序下的 0-based 排位；仅支持 SQL 原生排序，不支持 random / seed 排序
 
         用「统计排在该文件之前的行数」代替 ROW_NUMBER() 全表窗口,
@@ -2891,8 +3314,13 @@ class Database:
             strict=strict,
             min_heat=min_heat,
             max_heat=max_heat,
+            min_duration_ms=min_duration_ms,
+            max_duration_ms=max_duration_ms,
+            min_size_bytes=min_size_bytes,
+            max_size_bytes=max_size_bytes,
             name=name,
             media_kind=media_kind,
+            tag_estimate=self._tag_match_upper_bound(cursor, tag_ids, strict),
         )
         # 先取目标行的排序字段;文件不存在时与旧实现一致返回 None
         cursor.execute('SELECT id, created_at, duration_ms, heat_value FROM files WHERE id = ?', (file_id,))

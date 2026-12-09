@@ -340,21 +340,44 @@ export default function ParticleWhale({ className, density = 1600, opacity = 1, 
       mouse.x = NaN
       mouse.y = NaN
     }
-    const onPointerDown = (e: PointerEvent) => {
-      const burst = (p: { x: number; y: number; vx: number; vy: number }) => {
-        const dx = p.x - e.clientX
-        const dy = p.y - e.clientY
+    /** 在 (x,y) 处制造一次冲击波：粒子按距离衰减地向外弹开 */
+    const burstAt = (x: number, y: number, radius: number, force: number) => {
+      const push = (p: { x: number; y: number; vx: number; vy: number }) => {
+        const dx = p.x - x
+        const dy = p.y - y
         const d2 = dx * dx + dy * dy
-        const R = 220
-        if (d2 < R * R) {
+        if (d2 < radius * radius) {
           const d = Math.sqrt(d2) || 1
-          const f = (1 - d / R) * 14
+          const f = (1 - d / radius) * force
           p.vx += (dx / d) * f
           p.vy += (dy / d) * f
         }
       }
-      whale.forEach(burst)
-      mesh.forEach(burst)
+      whale.forEach(push)
+      mesh.forEach(push)
+    }
+
+    const onPointerDown = (e: PointerEvent) => {
+      burstAt(e.clientX, e.clientY, 220, 14)
+    }
+
+    /**
+     * 外部冲击波：锁屏敲键 / 解锁成功时通过 window 事件触发，
+     * 让点阵场对输入产生即时反馈（detail: { x, y, radius, force }）。
+     */
+    const onExternalBurst = (e: Event) => {
+      const detail = (e as CustomEvent<{ x?: number; y?: number; radius?: number; force?: number }>).detail || {}
+      const x = Number(detail.x)
+      const y = Number(detail.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return
+      const radius = Number(detail.radius)
+      const force = Number(detail.force)
+      burstAt(
+        x,
+        y,
+        Number.isFinite(radius) ? Math.min(600, Math.max(20, radius)) : 220,
+        Number.isFinite(force) ? Math.min(40, Math.max(1, force)) : 14,
+      )
     }
 
     resize()
@@ -362,6 +385,7 @@ export default function ParticleWhale({ className, density = 1600, opacity = 1, 
     window.addEventListener('pointermove', onPointerMove, { passive: true })
     window.addEventListener('pointerleave', onPointerLeave)
     if (interactive) window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('cw:burst', onExternalBurst)
 
     if (reduceMotion) {
       ctx.clearRect(0, 0, width, height)
@@ -377,6 +401,7 @@ export default function ParticleWhale({ className, density = 1600, opacity = 1, 
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerleave', onPointerLeave)
       window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('cw:burst', onExternalBurst)
     }
   }, [density, size, offsetY, showMesh, showWhale])
 

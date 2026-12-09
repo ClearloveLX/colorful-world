@@ -6,6 +6,7 @@ import zipfile
 import tempfile
 import base64
 import io
+import random
 import re
 import queue
 import threading
@@ -19,7 +20,22 @@ import functools
 from collections import OrderedDict
 
 from backend.data.database import Database, compute_md5, get_data_root, resolve_abs
+from backend.services.avatar_crop import (
+    DEFAULT_AVATAR_SIZE,
+    HANDLE_DRAW_SIZE,
+    box_to_source,
+    centered_square,
+    encode_square_base64,
+    fit_display_size,
+    hit_test,
+    select_all_square,
+    update_drag,
+    zoom_square,
+)
 from backend.services.file_manager import FileManager
+from backend.services.file_order import natural_order_cmp, sorted_paths_by_name
+from backend.services.library_layout import resolve_good_subfolder
+from backend.services.preview_candidates import BATCH_SIZE, CandidatePool
 from backend.services.media_detector import (
     MEDIA_KIND_AUDIO,
     MEDIA_KIND_IMAGE,
@@ -34,6 +50,47 @@ def _win_logical_cmp(a, b):
         return ctypes.windll.Shlwapi.StrCmpLogicalW(str(a), str(b))
     except Exception:
         return (a > b) - (a < b)
+
+
+def natural_cmp():
+    """资源管理器式自然序比较器（2.jpg 在 10.jpg 前面）。
+
+    顺序规则集中在 backend/services/file_order.py：普通处理的列表、视频预览列表、
+    批量导入都调它，避免"看到的顺序"和"导入的顺序"各写一份又走散。
+    """
+    return natural_order_cmp(_win_logical_cmp)
+
+
+def _sorted_by_name(paths):
+    """按文件名自然序排路径（见 file_order.sorted_paths_by_name）。"""
+    return sorted_paths_by_name(paths, natural_cmp())
+
+
+def scan_media_paths(root_folder, extensions, recursive=False):
+    """扫描文件夹里的媒体文件，返回**按文件名自然序**排好的绝对路径列表。
+
+    顺序就是普通处理列表的加载顺序（自然序，2.jpg 在 10.jpg 前面）。批量导入按这个
+    顺序逐个入库，文件 ID 与序号子文件夹才会跟用户在列表里看到的顺序一致。
+    不递归时 `os.listdir` 只给文件名；递归时 `os.walk` 给完整路径，两者都再排一次 ——
+    Windows 的目录序接近自然序但不保证，跨平台更不一致。
+    """
+    allowed = {str(e).lower() for e in extensions}
+    found = []
+    try:
+        if recursive:
+            for root_dir, _dirs, names in os.walk(root_folder):
+                for name in names:
+                    path = os.path.join(root_dir, name)
+                    if os.path.splitext(name)[1].lower() in allowed:
+                        found.append(path)
+        else:
+            for name in os.listdir(root_folder):
+                path = os.path.join(root_folder, name)
+                if os.path.isfile(path) and os.path.splitext(name)[1].lower() in allowed:
+                    found.append(path)
+    except OSError:
+        pass  # 目录不存在/不可读：返回已经扫到的部分（调用方会自己判空）
+    return _sorted_by_name(found)
 
 
 def _apply_exif_orientation(img):
@@ -109,6 +166,791 @@ def get_video_processor_toolbar_layout():
     )
 
 
+# ========== 头像裁切（"设置预览图"） ==========
+# 几何计算全部在 backend/services/avatar_crop.py（纯函数、有单元测试），
+# 这里只负责画布交互；两套坐标（显示 / 原图）的换算只有 box_to_source() 一个入口。
+
+AVATAR_DIALOG_MAX_DISPLAY = (860, 620)   # 裁切画布上限，屏幕小会自动再收
+AVATAR_PREVIEW_SIZE = 168                # 右侧"头像预览"方框边长
+# JPEG 解码降采样上限。PIL 的 draft() 只能按 1/2、1/4、1/8 降，且要求**两个方向**
+# 都至少是请求尺寸的 2 倍才会真的降：1500 正好让 4000×3000 的手机照片降到 2000×1500
+# （解码量和内存都降到 1/4），而 512 的头像仍有约 4 倍超采样，够清晰。
+AVATAR_LOAD_MAX_SIDE = 1500
+
+
+def load_image_for_avatar(path, max_side=AVATAR_LOAD_MAX_SIDE):
+    """读取用于裁头像的图片：EXIF 转正 + 模式归一 + 大图解码降采样。
+
+    `Image.draft()` 让 JPEG 在解码阶段就按 1/2、1/4、1/8 降采样：手机照片动辄
+    4000×3000，整张 load 又慢又占内存，而头像最终只存 512×512。
+    draft 必须在真正解码前调用（这里由 _apply_exif_orientation 触发解码），
+    非 JPEG（PNG/GIF/WebP）会走原分辨率，反正它们通常也不大。
+    """
+    with Image.open(path) as img:
+        try:
+            if (img.format or "").upper() in ("JPEG", "MPO"):
+                img.draft("RGB", (int(max_side), int(max_side)))
+        except Exception:
+            pass
+        out = _apply_exif_orientation(img)
+    if out.mode in ("P", "LA"):
+        # P 模式直接 LANCZOS 缩放会把调色板当索引值插值，先转 RGBA
+        out = out.convert("RGBA")
+    elif out.mode not in ("RGB", "RGBA", "L"):
+        out = out.convert("RGB")
+    return out
+
+
+class SquareCropDialog:
+    """正方形头像裁切对话框：选好图片后拖一个正方框圈住要当头像的部分。
+
+    交互（全部只动显示坐标，确认时一次性换算到原图）：
+      · 框内拖动 = 移动；8 个手柄拖动 = 等比缩放，永远保持正方形且不越出图片
+      · 滚轮 / +- = 以框中心缩放；方向键微调（按住 Shift 走 10px）；双击 = 最大正方形
+      · 回车 = 确认并返回 base64，Esc / 关窗 = 取消返回 None
+
+    结果直接是 base64 JPEG 字符串 —— `Database.update_model_preview()` /
+    `update_tag_preview()` 接受"非文件路径"的原样入库，Web 端 `_to_data_url()`
+    再补 `data:image/jpeg;base64,` 前缀，所以这里必须是 JPEG。
+    """
+
+    _HANDLE_CURSORS = {
+        "nw": "size_nw_se", "se": "size_nw_se",
+        "ne": "size_ne_sw", "sw": "size_ne_sw",
+        "n": "size_ns", "s": "size_ns",
+        "w": "size_we", "e": "size_we",
+        "move": "fleur",
+    }
+
+    def __init__(self, parent, image, title="裁切头像", out_size=DEFAULT_AVATAR_SIZE,
+                 info_text=None):
+        self.parent = parent
+        self.image = image
+        self.title = title
+        self.out_size = int(out_size)
+        self.info_text = info_text or f"拖动方框选择头像区域，确认后自动裁成 {self.out_size}×{self.out_size}"
+        self.result = None
+        self.box = (0, 0, 1)
+        self._drag = None
+        self._preview_after_id = None
+        self._cursor = None
+        self.src_w, self.src_h = image.size
+        self._build_ui()
+        self.box = centered_square(self.disp_w, self.disp_h)
+        self._render()
+        self._update_preview()
+
+    # ---------- 窗口搭建 ----------
+
+    def _build_ui(self):
+        max_w, max_h = AVATAR_DIALOG_MAX_DISPLAY
+        try:
+            screen_w = self.parent.winfo_screenwidth()
+            screen_h = self.parent.winfo_screenheight()
+            max_w = max(360, min(max_w, screen_w - 300))
+            max_h = max(300, min(max_h, screen_h - 260))
+        except Exception:
+            pass
+        self.scale, self.disp_w, self.disp_h = fit_display_size(self.src_w, self.src_h, max_w, max_h)
+        self.display_image = self.image.resize((self.disp_w, self.disp_h), Image.Resampling.LANCZOS)
+
+        win = tk.Toplevel(self.parent)
+        self.win = win
+        win.title(self.title)
+        win.transient(self.parent)
+        win.resizable(False, False)
+
+        body = ttk.Frame(win)
+        body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 2))
+
+        left = ttk.Frame(body)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.canvas = tk.Canvas(left, width=self.disp_w, height=self.disp_h,
+                                highlightthickness=1, highlightbackground="#3a3f4b",
+                                cursor="crosshair")
+        self.canvas.pack()
+        self.photo = ImageTk.PhotoImage(self.display_image)
+        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
+
+        side = ttk.Frame(body)
+        side.pack(side=tk.LEFT, fill=tk.Y, padx=(12, 0))
+        ttk.Label(side, text="头像预览").pack(anchor=tk.W)
+        self.preview_canvas = tk.Canvas(side, width=AVATAR_PREVIEW_SIZE, height=AVATAR_PREVIEW_SIZE,
+                                        bg="white", highlightthickness=1,
+                                        highlightbackground="#c9ced8")
+        self.preview_canvas.pack(pady=(4, 6))
+        self.preview_photo = None
+        ttk.Label(side, text=f"输出 {self.out_size}×{self.out_size} JPEG",
+                  foreground="#666").pack(anchor=tk.W)
+        self.size_label = ttk.Label(side, text="", foreground="#666", justify=tk.LEFT)
+        self.size_label.pack(anchor=tk.W, pady=(8, 0))
+        ttk.Label(side, text=self.info_text, foreground="#666", wraplength=190,
+                  justify=tk.LEFT).pack(anchor=tk.W, pady=(8, 0))
+
+        bar = ttk.Frame(win)
+        bar.pack(fill=tk.X, padx=10, pady=(6, 10))
+        ttk.Label(bar, text="拖动移动 · 拖角/边缩放 · 滚轮缩放 · 方向键微调 · 回车确定",
+                  foreground="#888").pack(side=tk.LEFT)
+        ttk.Button(bar, text="取消", command=self._cancel).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(bar, text="确定", command=self._confirm).pack(side=tk.RIGHT)
+        ttk.Button(bar, text="最大", command=self._select_all).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(bar, text="重置", command=self._reset).pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Motion>", self._on_hover)
+        self.canvas.bind("<Double-Button-1>", lambda e: self._select_all())
+        # Windows 用 <MouseWheel>，X11 用 Button-4/5；两个都绑，哪个平台都不会失灵
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Button-4>", self._on_wheel)
+        self.canvas.bind("<Button-5>", self._on_wheel)
+
+        win.bind("<Return>", lambda e: self._confirm())
+        win.bind("<KP_Enter>", lambda e: self._confirm())
+        win.bind("<Escape>", lambda e: self._cancel())
+        # 键盘绑两处：焦点在画布上时 widget 级绑定先生效，焦点跑到按钮上时靠 toplevel 级兜底
+        for seq, handler in (
+            ("<Left>", lambda e: self._nudge(-1, 0, e)),
+            ("<Right>", lambda e: self._nudge(1, 0, e)),
+            ("<Up>", lambda e: self._nudge(0, -1, e)),
+            ("<Down>", lambda e: self._nudge(0, 1, e)),
+            ("<a>", lambda e: self._select_all()),
+            ("<A>", lambda e: self._select_all()),
+            ("<plus>", lambda e: self._zoom(1.12)),
+            ("<equal>", lambda e: self._zoom(1.12)),
+            ("<KP_Add>", lambda e: self._zoom(1.12)),
+            ("<minus>", lambda e: self._zoom(1 / 1.12)),
+            ("<KP_Subtract>", lambda e: self._zoom(1 / 1.12)),
+        ):
+            win.bind(seq, handler)
+            self.canvas.bind(seq, handler)
+        win.protocol("WM_DELETE_WINDOW", self._cancel)
+
+    # ---------- 绘制 ----------
+
+    def _handle_points(self):
+        x, y, size = self.box
+        right = x + size
+        bottom = y + size
+        mid_x = x + size / 2.0
+        mid_y = y + size / 2.0
+        return ((x, y), (mid_x, y), (right, y), (right, mid_y),
+                (right, bottom), (mid_x, bottom), (x, bottom), (x, mid_y))
+
+    def _render(self):
+        canvas = self.canvas
+        canvas.delete("ov")
+        x, y, size = self.box
+        right = x + size
+        bottom = y + size
+        # 框外压暗（Tk 画布没有 alpha，用 stipple 点阵模拟半透明遮罩）
+        dim = {"fill": "#0b0f18", "stipple": "gray50", "outline": "", "tags": "ov"}
+        canvas.create_rectangle(0, 0, self.disp_w, y, **dim)
+        canvas.create_rectangle(0, bottom, self.disp_w, self.disp_h, **dim)
+        canvas.create_rectangle(0, y, x, bottom, **dim)
+        canvas.create_rectangle(right, y, self.disp_w, bottom, **dim)
+        # 三分构图线
+        for i in (1, 2):
+            offset = size * i / 3.0
+            canvas.create_line(x + offset, y, x + offset, bottom, fill="#ffffff", dash=(3, 3), tags="ov")
+            canvas.create_line(x, y + offset, right, y + offset, fill="#ffffff", dash=(3, 3), tags="ov")
+        canvas.create_rectangle(x, y, right, bottom, outline="#6799fe", width=2, tags="ov")
+        half = HANDLE_DRAW_SIZE / 2.0
+        for hx, hy in self._handle_points():
+            canvas.create_rectangle(hx - half, hy - half, hx + half, hy + half,
+                                    fill="#6799fe", outline="#ffffff", width=1, tags="ov")
+        self._refresh_size_label()
+
+    def _refresh_size_label(self):
+        src_x, src_y, src_size = box_to_source(self.box, self.scale, self.src_w, self.src_h)
+        lines = [
+            f"图片 {self.src_w}×{self.src_h}",
+            f"裁切 {src_size}×{src_size}",
+            f"左上角 ({src_x}, {src_y})",
+        ]
+        # 视频封面通常只有 480~1280 长边，框到最小可用区域时会小于输出边长，提前说清楚
+        if min(self.src_w, self.src_h) < self.out_size:
+            lines.append(f"⚠ 源图不足 {self.out_size}×{self.out_size}，头像会被放大")
+        self.size_label.config(text="\n".join(lines))
+
+    def _update_preview(self):
+        self._preview_after_id = None
+        try:
+            if not self.win.winfo_exists():
+                return
+        except Exception:
+            return
+        x, y, size = (int(v) for v in self.box)
+        size = max(1, min(size, self.disp_w - x, self.disp_h - y))
+        crop = self.display_image.crop((x, y, x + size, y + size))
+        crop = crop.resize((AVATAR_PREVIEW_SIZE, AVATAR_PREVIEW_SIZE), Image.Resampling.LANCZOS)
+        self.preview_photo = ImageTk.PhotoImage(crop)
+        self.preview_canvas.delete("all")
+        self.preview_canvas.create_image(AVATAR_PREVIEW_SIZE // 2, AVATAR_PREVIEW_SIZE // 2,
+                                         image=self.preview_photo, anchor=tk.CENTER)
+
+    def _schedule_preview(self, immediate=False):
+        """拖动时每一帧都重算预览太浪费，压到 90ms 一次；松开鼠标立刻刷新。"""
+        if self._preview_after_id is not None:
+            try:
+                self.win.after_cancel(self._preview_after_id)
+            except Exception:
+                pass
+            self._preview_after_id = None
+        if immediate:
+            self._update_preview()
+        else:
+            self._preview_after_id = self.win.after(90, self._update_preview)
+
+    def _apply_box(self, new_box, immediate=False):
+        if tuple(new_box) == tuple(self.box):
+            return
+        self.box = tuple(new_box)
+        self._render()
+        self._schedule_preview(immediate=immediate)
+
+    # ---------- 鼠标 / 键盘 ----------
+
+    def _on_press(self, event):
+        mode = hit_test(self.box, event.x, event.y)
+        if mode is None:
+            return
+        # 记下按下那一刻的框和鼠标位置：拖动全程以它为基准，回到原点就精确回原位
+        self._drag = {"mode": mode, "start": (event.x, event.y), "box": self.box}
+
+    def _on_motion(self, event):
+        if not self._drag:
+            return
+        self._apply_box(update_drag(self._drag["box"], self._drag["mode"], self._drag["start"],
+                                    (event.x, event.y), self.disp_w, self.disp_h))
+
+    def _on_release(self, event):
+        if not self._drag:
+            return
+        self._drag = None
+        self._schedule_preview(immediate=True)
+
+    def _on_hover(self, event):
+        cursor = self._HANDLE_CURSORS.get(hit_test(self.box, event.x, event.y), "crosshair")
+        if cursor != self._cursor:
+            self._cursor = cursor
+            try:
+                self.canvas.config(cursor=cursor)
+            except Exception:
+                pass
+
+    def _on_wheel(self, event):
+        num = getattr(event, "num", None)
+        delta = getattr(event, "delta", 0) or 0
+        if num == 4:
+            up = True
+        elif num == 5:
+            up = False
+        elif delta:
+            up = delta > 0
+        else:
+            return "break"
+        self._zoom(1.12 if up else 1 / 1.12)
+        return "break"
+
+    def _nudge(self, dx, dy, event=None):
+        step = 10 if (event is not None and (getattr(event, "state", 0) & 0x0001)) else 1
+        self._apply_box(update_drag(self.box, "move", (0, 0), (dx * step, dy * step),
+                                    self.disp_w, self.disp_h))
+        return "break"
+
+    def _zoom(self, factor):
+        self._drag = None
+        self._apply_box(zoom_square(self.box, factor, self.disp_w, self.disp_h))
+        return "break"
+
+    def _reset(self):
+        self._drag = None  # 双击会同时触发 <Button-1> 和 <Double-Button-1>，别让半截拖动活下来
+        self._apply_box(centered_square(self.disp_w, self.disp_h), immediate=True)
+        return "break"
+
+    def _select_all(self):
+        self._drag = None
+        self._apply_box(select_all_square(self.disp_w, self.disp_h), immediate=True)
+        return "break"
+
+    # ---------- 收尾 ----------
+
+    def _confirm(self):
+        try:
+            source_box = box_to_source(self.box, self.scale, self.src_w, self.src_h)
+            self.result = encode_square_base64(self.image, source_box, out_size=self.out_size)
+        except Exception as exc:
+            messagebox.showerror("裁切失败", f"无法生成头像：{exc}", parent=self.win)
+            return "break"
+        self._close()
+        return "break"
+
+    def _cancel(self):
+        self.result = None
+        self._close()
+        return "break"
+
+    def _close(self):
+        if self._preview_after_id is not None:
+            try:
+                self.win.after_cancel(self._preview_after_id)
+            except Exception:
+                pass
+            self._preview_after_id = None
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+    def _center_on_parent(self):
+        try:
+            self.win.update_idletasks()
+            width = self.win.winfo_reqwidth()
+            height = self.win.winfo_reqheight()
+            screen_w = self.win.winfo_screenwidth()
+            screen_h = self.win.winfo_screenheight()
+            parent_w = self.parent.winfo_width()
+            parent_h = self.parent.winfo_height()
+            if parent_w <= 1 or parent_h <= 1:
+                x = (screen_w - width) // 2
+                y = (screen_h - height) // 2
+            else:
+                x = self.parent.winfo_rootx() + (parent_w - width) // 2
+                y = self.parent.winfo_rooty() + (parent_h - height) // 2
+            x = max(0, min(x, screen_w - width))
+            y = max(0, min(y, screen_h - height))
+            self.win.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+    def show(self):
+        """模态显示；返回 base64 头像字符串，用户取消返回 None。"""
+        self._center_on_parent()
+        try:
+            self.win.grab_set()
+        except Exception:
+            pass
+        self.canvas.focus_set()
+        try:
+            self.win.focus_force()
+        except Exception:
+            pass
+        try:
+            self.win.wait_window()
+        except Exception:
+            pass
+        return self.result
+
+
+# ========== 从已录入媒体里挑预览图 ==========
+# 大头像往往就在库里已有的图片/视频里，没必要先去文件管理器翻。
+# 取数逻辑在 backend/services/preview_candidates.py（纯函数、有单测），这里只做网格与线程。
+
+PICKER_TILE_W = 196          # 单个候选格子宽（画布）
+PICKER_TILE_H = 130          # 单个候选格子高
+PICKER_COLUMNS = 5           # 每行 5 个
+PICKER_THUMB_MAX_SIDE = 480  # 生成缩略图时的解码上限（只要 196×130，不必读原图）
+PICKER_VIDEO_FRAME_RATIO = 0.10  # 视频取帧位置：片头常有黑场，取 10% 处
+
+
+def _format_duration_short(duration_ms):
+    """毫秒 → "m:ss"，用于候选格子上的时长角标。"""
+    try:
+        total = int(float(duration_ms or 0) // 1000)
+    except Exception:
+        return ""
+    if total <= 0:
+        return ""
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def _media_kind_of_row(row, path=None):
+    """行里的 media_kind 优先；为空时按扩展名兜底（老数据可能没识别）。"""
+    kind = str((row or {}).get("media_kind") or "").strip().lower()
+    if kind in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO, MEDIA_KIND_AUDIO):
+        return kind
+    ext = os.path.splitext(str(path or (row or {}).get("file_path") or ""))[1].lower()
+    if ext in ImageClassifierApp.VIDEO_EXTENSIONS:
+        return MEDIA_KIND_VIDEO
+    if ext in ImageClassifierApp.AUDIO_EXTENSIONS:
+        return MEDIA_KIND_AUDIO
+    if ext in ImageClassifierApp.IMAGE_EXTENSIONS:
+        return MEDIA_KIND_IMAGE
+    return MEDIA_KIND_UNKNOWN
+
+
+def read_video_frame_image(path, ratio=PICKER_VIDEO_FRAME_RATIO):
+    """读视频的一帧为 PIL 图片：默认取 10% 处（片头常是黑场/台标），失败回退首帧。"""
+    cap = cv2.VideoCapture(path)
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total > 1 and ratio > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(total - 1, int(total * ratio))))
+        ok, frame = cap.read()
+        if (not ok or frame is None) and total > 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = cap.read()
+        if not ok or frame is None:
+            raise RuntimeError("无法读取视频帧")
+        return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    finally:
+        try:
+            cap.release()
+        except Exception:
+            pass
+
+
+def resolve_media_row_path(row):
+    """取出行里的真实文件路径：查询出口给的是 data/ 相对路径，这里统一转绝对路径。"""
+    raw = str((row or {}).get("file_path") or "")
+    if not raw:
+        return ""
+    try:
+        # resolve_abs 对越界路径返回 None，此时保留原值让调用方明确报"文件不存在"
+        return resolve_abs(raw) or raw
+    except Exception:
+        return raw
+
+
+def load_media_cover_image(row, max_side=None):
+    """读库里已生成的封面图（视频的"系统封面"，也就是卡片/网格上显示的那张）。
+
+    没有封面字段、封面文件被删、或者根本不是图片 → 返回 None，由调用方回退。
+    """
+    thumb_path = str((row or {}).get("thumbnail_path") or "")
+    if not thumb_path:
+        return None
+    try:
+        thumb_path = resolve_abs(thumb_path) or ""
+    except Exception:
+        return None
+    if not thumb_path or not os.path.isfile(thumb_path):
+        return None
+    try:
+        with Image.open(thumb_path) as handle:
+            image = _apply_exif_orientation(handle)
+    except Exception:
+        return None
+    if max_side and max(image.size) > max_side:
+        image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return image
+
+
+def load_media_preview_image(row, max_side=AVATAR_LOAD_MAX_SIDE, prefer_cover=True):
+    """把一条媒体记录变成能进裁切框的 PIL 图片。
+
+    **视频优先用库里已生成的封面图**（`thumbnail_path`，即选择器格子里显示的那张）：
+    裁切框里看到的必须和用户刚点的那张是同一张图，否则就是"看着是这张、裁出来是另一张"。
+    只有没有封面（老数据 / 封面文件丢了）才回退到取一帧——片头常见黑场，所以取 10% 处。
+
+    图片没有"封面"概念，直接用原图（JPEG 走 draft 降采样）；音频明确报错（没有可用画面）。
+    """
+    path = resolve_media_row_path(row)
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError(path or "(空路径)")
+    kind = _media_kind_of_row(row, path)
+    if kind == MEDIA_KIND_AUDIO:
+        raise ValueError("音频文件没有可用画面")
+    if kind == MEDIA_KIND_VIDEO:
+        if prefer_cover:
+            cover = load_media_cover_image(row, max_side=max_side)
+            if cover is not None:
+                return cover
+        return read_video_frame_image(path)
+    return load_image_for_avatar(path, max_side=max_side)
+
+
+def load_media_thumbnail_image(row, size=(PICKER_TILE_W - 8, PICKER_TILE_H - 8),
+                               max_side=PICKER_THUMB_MAX_SIDE):
+    """候选格子用的小图。
+
+    与裁切用图**同源**（都走 `load_media_preview_image`，只是再缩到格子大小），
+    这样"格子里看到哪张"和"点确定后裁哪张"在结构上就不可能不一致。
+    """
+    image = load_media_preview_image(row, max_side=max_side)
+    image.thumbnail(size, Image.Resampling.LANCZOS)
+    return image
+
+
+class MediaPreviewPickerDialog:
+    """从"本模特 / 本标签的已录入媒体"里挑一张当预览图。
+
+    一次随机展示 10 条（图片 + 视频混合），「换一批」再取 10 条且尽量不与之前重复；
+    单击选中，双击直接确定。选中后由调用方接着弹正方框裁切。
+
+    `fetch(media_kind, limit)` 由调用方注入（走 Database.query_files_with_filters），
+    所以这个类不关心"模特还是标签"，也不碰数据库。
+
+    show() 返回值：
+      · {"source": "media", "row": <file 行>} —— 选中了某条已录入媒体
+      · {"source": "local"}                   —— 用户点了"从本地选择图片…"
+      · None                                  —— 取消
+    """
+
+    def __init__(self, parent, fetch, title="选择预览图", subtitle="", batch_size=BATCH_SIZE,
+                 allow_local=True, empty_hint=None):
+        self.parent = parent
+        self.fetch = fetch
+        self.title = title
+        self.subtitle = subtitle
+        self.batch_size = max(1, int(batch_size))
+        self.allow_local = allow_local
+        self.empty_hint = empty_hint or "这里还没有已录入的媒体。可以点右上角「从本地选择图片…」"
+        self.pool = CandidatePool(fetch, batch_size=self.batch_size)
+        self.result = None
+        self._token = 0
+        self._alive = True
+        self._selected = -1
+        self._tiles = []
+        self._batch = []
+        self._build_ui()
+        self.reload()
+
+    # ---------- 窗口搭建 ----------
+
+    def _build_ui(self):
+        win = tk.Toplevel(self.parent)
+        self.win = win
+        win.title(self.title)
+        win.transient(self.parent)
+        win.resizable(False, False)
+
+        header = ttk.Frame(win)
+        header.pack(fill=tk.X, padx=12, pady=(10, 2))
+        ttk.Label(header, text=self.title, font=("Arial", 10, "bold")).pack(side=tk.LEFT)
+        ttk.Button(header, text="换一批", command=self.reload).pack(side=tk.RIGHT)
+        if self.allow_local:
+            ttk.Button(header, text="从本地选择图片…",
+                       command=self._choose_local).pack(side=tk.RIGHT, padx=(0, 6))
+        if self.subtitle:
+            ttk.Label(win, text=self.subtitle, foreground="#666").pack(anchor=tk.W, padx=12)
+
+        self.grid_frame = ttk.Frame(win)
+        self.grid_frame.pack(padx=12, pady=(6, 2))
+        for index in range(self.batch_size):
+            row, col = divmod(index, PICKER_COLUMNS)
+            tile = self._make_tile(self.grid_frame, index)
+            tile["frame"].grid(row=row, column=col, padx=5, pady=5)
+            self._tiles.append(tile)
+        self.empty_label = ttk.Label(self.grid_frame, text="", foreground="#888",
+                                     justify=tk.CENTER, wraplength=560)
+
+        self.status_label = ttk.Label(win, text="", foreground="#666")
+        self.status_label.pack(anchor=tk.W, padx=14)
+
+        bar = ttk.Frame(win)
+        bar.pack(fill=tk.X, padx=12, pady=(6, 12))
+        ttk.Label(bar, text="单击选中 · 双击直接使用", foreground="#888").pack(side=tk.LEFT)
+        ttk.Button(bar, text="取消", command=self._cancel).pack(side=tk.RIGHT, padx=(6, 0))
+        self.ok_btn = ttk.Button(bar, text="确定", command=self._confirm, state=tk.DISABLED)
+        self.ok_btn.pack(side=tk.RIGHT)
+
+        win.bind("<Escape>", lambda e: self._cancel())
+        win.bind("<Return>", lambda e: self._confirm())
+        win.bind("<KP_Enter>", lambda e: self._confirm())
+        win.protocol("WM_DELETE_WINDOW", self._cancel)
+
+    def _make_tile(self, parent, index):
+        frame = ttk.Frame(parent)
+        canvas = tk.Canvas(frame, width=PICKER_TILE_W, height=PICKER_TILE_H, bg="white",
+                           highlightthickness=3, highlightbackground="#c9ced8", cursor="hand2")
+        canvas.pack()
+        label = ttk.Label(frame, text="", width=26, anchor=tk.CENTER, foreground="#555")
+        label.pack(pady=(2, 0))
+        canvas.bind("<Button-1>", lambda e, i=index: self._select(i))
+        canvas.bind("<Double-Button-1>", lambda e, i=index: self._confirm(i))
+        return {"frame": frame, "canvas": canvas, "label": label, "photo": None, "row": None}
+
+    # ---------- 取数 / 渲染 ----------
+
+    def _display_name(self, row):
+        name = str((row or {}).get("original_file_name") or (row or {}).get("file_name") or "")
+        if len(name) > 26:
+            name = name[:12] + "…" + name[-11:]
+        return name or "(未命名)"
+
+    def _show_empty(self, message=None):
+        for tile in self._tiles:
+            tile["frame"].grid_remove()
+        self.empty_label.config(text=message or self.empty_hint)
+        self.empty_label.grid(row=0, column=0, columnspan=PICKER_COLUMNS, pady=40)
+
+    def reload(self):
+        """换一批：重新取池并刷新 10 个格子。"""
+        self._token += 1
+        token = self._token
+        self._selected = -1
+        self._batch = []
+        self.ok_btn.config(state=tk.DISABLED)
+        self.status_label.config(text="正在随机读取…")
+        for tile in self._tiles:
+            tile["row"] = None
+            tile["photo"] = None
+            tile["label"].config(text="")
+            tile["canvas"].delete("all")
+            tile["canvas"].config(highlightbackground="#c9ced8")
+
+        try:
+            rows = self.pool.next_batch()
+        except Exception as exc:
+            rows = []
+            self.status_label.config(text=f"读取失败：{exc}")
+        self._batch = rows
+        if not rows:
+            self.empty_label.grid_remove()
+            self._show_empty()
+            self.status_label.config(text="没有可用的候选")
+            return
+
+        self.empty_label.grid_remove()
+        for index, tile in enumerate(self._tiles):
+            if index >= len(rows):
+                tile["frame"].grid_remove()
+                continue
+            row = rows[index]
+            tile["frame"].grid()
+            tile["row"] = row
+            tile["canvas"].create_text(PICKER_TILE_W // 2, PICKER_TILE_H // 2,
+                                       text="载入中…", fill="#9aa1ad")
+            tile["label"].config(text=self._display_name(row))
+        self.status_label.config(text=f"本批 {len(rows)} 条 · 已看过 {self.pool.seen_count} 条")
+
+        threading.Thread(target=self._load_worker, args=(token, list(rows)), daemon=True).start()
+
+    def _load_worker(self, token, rows):
+        """后台线程：逐张解码缩略图，回主线程贴图（不直接碰 Tk 控件）。"""
+        for index, row in enumerate(rows):
+            if not self._alive or token != self._token:
+                return
+            try:
+                image = load_media_thumbnail_image(row)
+            except Exception:
+                image = None
+            if not self._alive or token != self._token:
+                return
+            try:
+                self.win.after(0, lambda i=index, img=image, t=token: self._apply_thumb(t, i, img))
+            except Exception:
+                return
+
+    def _apply_thumb(self, token, index, image):
+        if not self._alive or token != self._token or index >= len(self._tiles):
+            return
+        tile = self._tiles[index]
+        if tile["row"] is None:
+            return
+        canvas = tile["canvas"]
+        canvas.delete("all")
+        if image is None:
+            canvas.create_text(PICKER_TILE_W // 2, PICKER_TILE_H // 2, text="读取失败", fill="#c0392b")
+            return
+        photo = ImageTk.PhotoImage(image)
+        tile["photo"] = photo  # 必须留引用，否则 Tk 会把图回收掉
+        canvas.create_image(PICKER_TILE_W // 2, PICKER_TILE_H // 2, image=photo, anchor=tk.CENTER)
+        if _media_kind_of_row(tile["row"]) == MEDIA_KIND_VIDEO:
+            self._draw_video_badge(canvas, tile["row"])
+
+    def _draw_video_badge(self, canvas, row):
+        text = "▶"
+        duration = _format_duration_short((row or {}).get("duration_ms"))
+        if duration:
+            text = f"▶ {duration}"
+        x1, y1 = PICKER_TILE_W - 70, PICKER_TILE_H - 26
+        canvas.create_rectangle(x1, y1, PICKER_TILE_W - 6, PICKER_TILE_H - 6,
+                                fill="#111827", outline="")
+        canvas.create_text(x1 + 32, y1 + 10, text=text, fill="#ffffff", font=("Arial", 8))
+
+    # ---------- 交互 ----------
+
+    def _select(self, index):
+        if index >= len(self._tiles) or self._tiles[index]["row"] is None:
+            return
+        self._selected = index
+        for i, tile in enumerate(self._tiles):
+            tile["canvas"].config(highlightbackground=("#6799fe" if i == index else "#c9ced8"))
+        self.ok_btn.config(state=tk.NORMAL)
+
+    def _selected_row(self):
+        if 0 <= self._selected < len(self._tiles):
+            return self._tiles[self._selected]["row"]
+        return None
+
+    def _confirm(self, index=None):
+        if isinstance(index, int) and index < len(self._tiles):
+            self._select(index)
+        row = self._selected_row()
+        if row is None:
+            return "break"
+        self.result = {"source": "media", "row": row}
+        self._close()
+        return "break"
+
+    def _choose_local(self):
+        self.result = {"source": "local"}
+        self._close()
+        return "break"
+
+    def _cancel(self):
+        self.result = None
+        self._close()
+        return "break"
+
+    def _close(self):
+        self._alive = False
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+    def show(self):
+        """模态显示；见类 docstring 的返回值说明。"""
+        self._center_on_parent()
+        try:
+            self.win.grab_set()
+        except Exception:
+            pass
+        try:
+            self.win.focus_force()
+        except Exception:
+            pass
+        try:
+            self.win.wait_window()
+        except Exception:
+            pass
+        return self.result
+
+    def _center_on_parent(self):
+        try:
+            self.win.update_idletasks()
+            width = self.win.winfo_reqwidth()
+            height = self.win.winfo_reqheight()
+            screen_w = self.win.winfo_screenwidth()
+            screen_h = self.win.winfo_screenheight()
+            parent_w = self.parent.winfo_width()
+            parent_h = self.parent.winfo_height()
+            if parent_w <= 1 or parent_h <= 1:
+                x = (screen_w - width) // 2
+                y = (screen_h - height) // 2
+            else:
+                x = self.parent.winfo_rootx() + (parent_w - width) // 2
+                y = self.parent.winfo_rooty() + (parent_h - height) // 2
+            x = max(0, min(x, max(0, screen_w - width)))
+            y = max(0, min(y, max(0, screen_h - height)))
+            self.win.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+
 def open_file_externally(path):
     """用系统默认关联程序打开文件。依次尝试 ShellExecuteW → os.startfile → rundll32 → explorer。
     不使用 cmd /c start（文件名含 & 或 " 时存在命令注入风险，见 backend/open_helper.py）。"""
@@ -140,6 +982,153 @@ def open_file_externally(path):
     except Exception:
         pass
     return False
+
+
+# ========== 列表框刷新 ==========
+# 模特管理 / 标签管理列表的"改顺序"卡顿来源：rebuild 用 delete(0, END) 清空时，
+# Tk 会把 yview 归零（表头位置），而 `selection_set()` **不会**滚动到选中项。
+# 于是上移/下移后选中项确实换了位，视图却停在最高点 —— 必须显式 see()。
+
+def find_listbox_index(items, selected_id):
+    """在 [(id, 文本), ...] 里按 id 找下标；找不到返回 None（id 为 None 时直接 None）。"""
+    if selected_id is None:
+        return None
+    for idx, item in enumerate(items):
+        if item[0] == selected_id:
+            return idx
+    return None
+
+
+# ========== 模特分类排序 ==========
+# 分类 = 模特类型（models.model_type_id → model_types），类型本身的先后看 model_types.sort_order。
+# 未分类的模特统一排在最后，并且全部按名称排序。
+
+# 未分类 / 分类 sort_order 缺失时用的哨兵：只参与排序比较，不会落库
+NO_MODEL_TYPE_SORT_KEY = float('inf')
+
+# 名称比较沿用 Windows 资源管理器的自然序（`_win_logical_cmp`）：同一个库里
+# "模特2" 排在 "模特10" 前面更符合直觉。cmp_to_key 把比较函数包成排序键，
+# 这样类型/未分类的优先级可以继续用普通元组表达。
+_NAME_SORT_KEY = functools.cmp_to_key(_win_logical_cmp)
+
+
+def model_type_display(model):
+    """模特在管理列表里的显示名：带分类时写成 "名字 · 分类"。"""
+    name = model.get('name') or ''
+    type_name = (model.get('model_type_name') or model.get('model_type') or '').strip()
+    return f"{name} · {type_name}" if type_name else name
+
+
+def model_type_sort_key(model, type_sort_orders=None):
+    """单个模特的排序键：类型靠前（按 model_types.sort_order），未分类垫底，同类内按名称。"""
+    orders = type_sort_orders or {}
+    name_key = _NAME_SORT_KEY(model.get('name') or '')
+    type_id = model.get('model_type_id')
+    if not type_id:
+        return (1, NO_MODEL_TYPE_SORT_KEY, name_key)
+    order = orders.get(type_id)
+    try:
+        order = float(order)
+    except (TypeError, ValueError):
+        order = NO_MODEL_TYPE_SORT_KEY
+    return (0, order, name_key)
+
+
+def sorted_models_by_type(models, type_sort_orders=None):
+    """按分类排好序的模特列表（不落库，纯函数）。"""
+    return sorted(models, key=lambda m: model_type_sort_key(m, type_sort_orders))
+
+
+def build_model_type_sort_key(models, type_sort_orders=None):
+    """分类排序的结果：[(模特id, 列表显示名), ...]，顺序即分类顺序。
+
+    返回的 id 顺序既能喂给 `Database.reorder_models_by_type()` 落库，
+    也能直接喂给 `refresh_listbox()` 渲染列表 —— 两者用同一份顺序，不会各说各话。
+    """
+    return [(m['id'], model_type_display(m)) for m in sorted_models_by_type(models, type_sort_orders)]
+
+
+def collect_model_rows(db):
+    """取全部模特（带分类名）与 分类id→分类名的映射，供分类排序与列表显示使用。"""
+    try:
+        models = db.get_all_models_with_type()
+    except Exception:
+        # 老库没有 model_type_id 列时退回基础查询，仍然能排序（只是没有分类名）
+        models = db.get_all_models()
+    type_names = {}
+    try:
+        type_names = {t.get('id'): t.get('name') for t in db.get_all_model_types()}
+    except Exception:
+        type_names = {}
+    for model in models:
+        if not model.get('model_type_name'):
+            model['model_type_name'] = type_names.get(model.get('model_type_id')) or model.get('model_type') or ''
+    return models, type_names
+
+
+def refresh_listbox(listbox, items, selected_id=None, follow=False, skip_select_event=True):
+    """重建 Listbox 内容，同时保留选中项与滚动位置，返回选中项现在的下标（没有则 None）。
+
+    修复的 BUG：刷新后（delete+insert）Tk 把视图归零，`selection_set()` 又不滚动，
+    所以"上移/下移"一按，当前画面就跳到列表最高点。
+
+    参数：
+      · items          —— [(id, 显示文本), ...]，顺序即列表显示顺序
+      · selected_id    —— 期望选中的 id；传 None 则尽量沿用刷新前的选中项
+      · follow         —— True=选中项就是 selected_id（必须 see() 到可见，如刚移动过的那一项）；
+                          False=尽量不动画面：选中项已在屏幕内就不滚动
+      · skip_select_event —— True 时给本次刷新打的选中变化加"静音"标志，
+                          让 <<ListboxSelect>> 回调跳过重复的 on_xxx_select()：
+                          刷新本身不该被当成用户点击（旧代码正是靠这个多余的
+                          selection_clear 事件把视图带回表头的）。
+    """
+    prev_selection = list(listbox.curselection())
+    prev_yview = listbox.yview()
+
+    # 先按"刷新前的选中项"定位：即使列表顺序变了，选中的还是同一个模特/标签
+    target_id = selected_id
+    if target_id is None and prev_selection:
+        prev_idx = prev_selection[0]
+        if 0 <= prev_idx < listbox.size():
+            prev_key = listbox.get(prev_idx)
+            for item in items:
+                if item[1] == prev_key:
+                    target_id = item[0]
+                    break
+
+    listbox.delete(0, tk.END)
+    for _item_id, display_text in items:
+        listbox.insert(tk.END, display_text)
+
+    new_index = find_listbox_index(items, target_id)
+    if new_index is None and selected_id is None and prev_selection:
+        # id 对不上（列表被外部改过）时退回原来的下标
+        old_idx = prev_selection[0]
+        if 0 <= old_idx < len(items):
+            new_index = old_idx
+
+    if skip_select_event:
+        listbox._skip_select_once = True
+    if new_index is None:
+        # 没有可恢复的选中项（搜索/筛选后很常见）：保留原滚动位置，别跳回表头
+        try:
+            listbox.yview_moveto(prev_yview[0])
+        except Exception:
+            pass
+        return None
+
+    listbox.selection_clear(0, tk.END)
+    listbox.selection_set(new_index)
+    if follow or not prev_selection:
+        listbox.see(new_index)
+    else:
+        # 「刷新」不该移动画面：只有选中项被滚出可视区时才跟随
+        first, last = listbox.yview()
+        total = max(1, len(items))
+        visible = max(1, int(round((last - first) * total)))
+        if not (first * total <= new_index < first * total + visible):
+            listbox.see(new_index)
+    return new_index
 
 
 class ImageClassifierApp:
@@ -248,6 +1237,75 @@ class ImageClassifierApp:
                 except Exception:
                     return None
             return None
+
+    def pick_square_avatar(self, parent, file_path, title="裁切头像"):
+        """从本地文件弹正方框裁图 → 返回 base64 JPEG；用户取消 / 读取失败返回 None。"""
+        try:
+            image = load_image_for_avatar(file_path)
+        except Exception as e:
+            messagebox.showerror("错误", f"读取图片失败：{str(e)}", parent=parent)
+            return None
+        return self.crop_avatar_image(parent, image, title=title)
+
+    def crop_avatar_image(self, parent, image, title="裁切头像"):
+        """对已读入的图片弹正方框裁切 → base64 JPEG；取消返回 None。"""
+        try:
+            return SquareCropDialog(parent, image, title=title).show()
+        except Exception as e:
+            messagebox.showerror("错误", f"打开裁切窗口失败：{str(e)}", parent=parent)
+            return None
+
+    def _preview_source_fetch(self, model_id=None, tag_id=None):
+        """给预览图选择器用的取数函数：只取该模特 / 该标签的已录入媒体（随机顺序）。"""
+
+        def fetch(media_kind, limit):
+            rows = self.db.query_files_with_filters(
+                model_ids=[model_id] if model_id else None,
+                tag_ids=[tag_id] if tag_id else None,
+                order='random',
+                seed=str(random.random()),
+                limit=int(limit),
+                media_kind=media_kind,
+            )
+            return rows or []
+
+        return fetch
+
+    def pick_preview_avatar(self, parent, title="设置预览图", model_id=None, tag_id=None,
+                            subtitle=""):
+        """预览图统一入口：先弹"从已录入媒体里挑"的选择器（可切本地选图）→ 正方框裁切 → base64。
+
+        模特和标签两处"设置预览图"都走这里，保证行为完全一致。
+        """
+        try:
+            picker = MediaPreviewPickerDialog(
+                parent,
+                self._preview_source_fetch(model_id=model_id, tag_id=tag_id),
+                title=title,
+                subtitle=subtitle,
+            )
+            choice = picker.show()
+        except Exception as e:
+            messagebox.showerror("错误", f"打开预览图选择器失败：{str(e)}", parent=parent)
+            return None
+        if not choice:
+            return None
+        if choice.get("source") == "local":
+            file_path = filedialog.askopenfilename(
+                parent=parent,
+                title="选择本地图片",
+                filetypes=[("图片文件", "*.jpg *.jpeg *.png *.gif *.bmp *.webp"), ("所有文件", "*.*")],
+            )
+            if not file_path:
+                return None
+            return self.pick_square_avatar(parent, file_path, title=title)
+        row = choice.get("row") or {}
+        try:
+            image = load_media_preview_image(row)
+        except Exception as e:
+            messagebox.showerror("错误", f"读取媒体失败：{str(e)}", parent=parent)
+            return None
+        return self.crop_avatar_image(parent, image, title=title)
 
     def _get_active_tag_lookup(self):
         tags = self.db.get_tags_with_category_name(only_active=True)
@@ -919,10 +1977,8 @@ class ImageClassifierApp:
             return
         files = self.file_manager.get_image_files()
         filtered = [p for p in files if not self.is_video_path(p)]
-        try:
-            self.image_files = sorted(filtered, key=functools.cmp_to_key(lambda a, b: _win_logical_cmp(os.path.basename(a), os.path.basename(b))))
-        except Exception:
-            self.image_files = sorted(filtered, key=lambda p: os.path.basename(p).lower())
+        # 自然序文件名（2.jpg 在 10.jpg 前面）：与批量导入、视频预览列表同一份实现
+        self.image_files = _sorted_by_name(filtered)
         self.file_listbox.delete(0, tk.END)
         self.image_display_names = [os.path.basename(p) for p in self.image_files]
         for display_name in self.image_display_names:
@@ -1265,9 +2321,21 @@ class ImageClassifierApp:
         btns.pack(fill=tk.X, padx=12, pady=(0, 12))
         start_btn = ttk.Button(btns, text="开始导入")
         start_btn.pack(side=tk.LEFT, padx=5)
-        ttk.Button(btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT, padx=5)
 
-        state = {'stop': False}
+        # state['alive']：窗口是否还在。worker 用 root.after 回主线程刷 UI，
+        # 已排队的回调在窗口销毁后仍会执行，往已销毁控件写值会抛 TclError。
+        state = {'stop': False, 'alive': True}
+
+        def on_close():
+            # 必须真的把 stop 置位：否则关掉对话框后 daemon 线程会继续跑完整个文件夹，
+            # 一边搬文件一边往已销毁的控件写值（TclError 的来源）。
+            state['stop'] = True
+            state['alive'] = False
+            win.destroy()
+
+        ttk.Button(btns, text="关闭", command=on_close).pack(side=tk.RIGHT, padx=5)
+        # 右上角 X 也要走同一条取消路径
+        win.protocol("WM_DELETE_WINDOW", on_close)
 
         def on_start():
             folder = folder_var.get().strip().strip('"')
@@ -1311,81 +2379,62 @@ class ImageClassifierApp:
         return MEDIA_KIND_UNKNOWN
 
     def _resolve_good_subfolder(self, model_id, ext_l, media_kind=None):
-        """与单文件保存一致的目录规则：data/good/<模特ID>/<3位序号>/。
+        """目录规则：data/good/<模特ID>/<3位序号>/。
 
-        图片：每个子文件夹最多 1000 个文件（计数含图片与视频，与图片保存流程一致）；
-        视频/音频：每个子文件夹最多 500 个（与视频保存流程一致）。
-        满额自动滚动到下一个序号文件夹，未满则继续使用最后一个。
+        实现在 backend/services/library_layout.py，与 Web 端(_resolve_model_subfolder)、
+        视频预览面板共用同一份，避免"同一文件夹在不同入口装法不同"（见该模块 docstring）。
         """
-        base_folder = os.path.join(get_data_root(), 'good', str(model_id))
-        os.makedirs(base_folder, exist_ok=True)
-        is_av = (media_kind in (MEDIA_KIND_VIDEO, MEDIA_KIND_AUDIO)) or (media_kind is None and ext_l in self.VIDEO_EXTENSIONS | self.AUDIO_EXTENSIONS)
-        if is_av:
-            limit = 500
-            def count_in(folder):
-                return sum(1 for f in os.listdir(folder)
-                           if os.path.isfile(os.path.join(folder, f))
-                           and os.path.splitext(f)[1].lower() in (self.VIDEO_EXTENSIONS | self.AUDIO_EXTENSIONS))
-        else:
-            limit = 1000
-            def count_in(folder):
-                return sum(1 for f in os.listdir(folder)
-                           if os.path.isfile(os.path.join(folder, f))
-                           and os.path.splitext(f)[1].lower() in (self.IMAGE_EXTENSIONS | self.VIDEO_EXTENSIONS))
-        subs = []
-        try:
-            subs = [n for n in os.listdir(base_folder) if os.path.isdir(os.path.join(base_folder, n)) and n.isdigit()]
-        except Exception:
-            subs = []
-        if not subs:
-            sub_name = "001"
-        else:
-            last = sorted(subs)[-1]
-            last_folder = os.path.join(base_folder, last)
-            try:
-                cnt = count_in(last_folder)
-            except Exception:
-                cnt = 0
-            if cnt >= limit:
-                sub_name = f"{int(last) + 1:03d}"
-            else:
-                sub_name = last
-        target_folder = os.path.join(base_folder, sub_name)
-        os.makedirs(target_folder, exist_ok=True)
-        return target_folder
+        return resolve_good_subfolder(
+            get_data_root(), model_id, media_kind=media_kind, ext_l=ext_l,
+            image_extensions=self.IMAGE_EXTENSIONS,
+            video_extensions=self.VIDEO_EXTENSIONS,
+            audio_extensions=self.AUDIO_EXTENSIONS,
+        )
 
     def _batch_import_worker(self, folder, recursive, skip_dupes, move_src, model_id, tag_ids, win, status_var, progress, start_btn, state):
-        """后台线程：批量导入整个文件夹（不触碰 Tk，只通过 root.after 更新 UI）"""
+        """后台线程：批量导入整个文件夹（不触碰 Tk，只通过 root.after 更新 UI）
+
+        `state` 是调用方（open_batch_import_dialog）持有的共享 dict：
+          - state['stop']  —— 用户在对话框点"关闭"/右上角 X 时置 True，循环据此中断；
+          - state['alive'] —— 窗口是否还在，用来丢弃"窗口已销毁但回调已排队"的 UI 更新。
+        """
+        def _ui_post(fn):
+            """包一层：窗口没了就什么都不做；控件已销毁导致的 TclError 也不再往上冒。"""
+            def run():
+                if not state.get('alive', True):
+                    return
+                try:
+                    fn()
+                except tk.TclError:
+                    state['alive'] = False
+            return run
+
         exts = self.IMAGE_EXTENSIONS | self.VIDEO_EXTENSIONS | self.AUDIO_EXTENSIONS
-        files = []
         try:
-            if recursive:
-                for root_dir, dirs, names in os.walk(folder):
-                    dirs.sort()
-                    for n in sorted(names):
-                        p = os.path.join(root_dir, n)
-                        if os.path.splitext(p)[1].lower() in exts:
-                            files.append(p)
-            else:
-                for n in sorted(os.listdir(folder)):
-                    p = os.path.join(folder, n)
-                    if os.path.isfile(p) and os.path.splitext(p)[1].lower() in exts:
-                        files.append(p)
+            # 按文件名**自然序**扫描：与普通处理列表的加载顺序完全一致。
+            # 旧实现用 `sorted(names)`（纯字符串序，10.jpg 会排在 2.jpg 前面），
+            # 入库顺序因此和用户在列表里看到的顺序对不上，数据看着"乱乱的"。
+            files = scan_media_paths(folder, exts, recursive=recursive)
         except Exception as e:
-            self.root.after(0, lambda: (status_var.set(f"扫描失败: {e}"), start_btn.config(state='normal')))
+            self.root.after(0, _ui_post(lambda: (status_var.set(f"扫描失败: {e}"), start_btn.config(state='normal'))))
             return
 
         total = len(files)
         if total == 0:
-            self.root.after(0, lambda: (status_var.set("没有找到图片/视频/音频文件"), start_btn.config(state='normal'),
-                                        messagebox.showinfo("批量导入", "该文件夹中没有可导入的媒体文件", parent=win)))
+            self.root.after(0, _ui_post(lambda: (status_var.set("没有找到图片/视频/音频文件"), start_btn.config(state='normal'),
+                                                messagebox.showinfo("批量导入", "该文件夹中没有可导入的媒体文件", parent=win))))
             return
 
         imported = skipped = errors = 0
         last_err = None
 
         def tick(i):
-            self.root.after(0, lambda i=i: self._batch_import_progress(status_var, progress, i, total, imported, skipped, errors))
+            # 快照计数器：imported/skipped/errors 由本线程持续累加，直接闭包捕获会在
+            # 主线程执行回调时读到撕裂的值。顺带用默认参数把 i 固定在此刻。
+            snapshot = (i, total, imported, skipped, errors)
+            self.root.after(0, _ui_post(
+                lambda s=snapshot: self._batch_import_progress(status_var, progress, s[0], s[1], s[2], s[3], s[4])
+            ))
 
         for i, src in enumerate(files, 1):
             if state['stop']:
@@ -1448,16 +2497,25 @@ class ImageClassifierApp:
             if i % 3 == 0 or i == total:
                 tick(i)
 
+        # 快照最终计数：finish 在主线程执行，不能再去读仍在被本线程改写的变量
+        stopped = bool(state['stop'])
+        done = (imported, skipped, errors, last_err)
+
         def finish():
+            if stopped:
+                # 被取消就别弹"导入完成"，否则用户会以为整个文件夹都导完了
+                status_var.set(f"已取消：导入 {done[0]}，跳过 {done[1]}，失败 {done[2]}")
+                start_btn.config(state='normal')
+                return
             progress['value'] = 100
-            status_var.set(f"完成：导入 {imported}，跳过 {skipped}，失败 {errors}")
+            status_var.set(f"完成：导入 {done[0]}，跳过 {done[1]}，失败 {done[2]}")
             start_btn.config(state='normal')
             messagebox.showinfo(
                 "批量导入完成",
-                f"导入 {imported} 个\n跳过(已存在) {skipped} 个\n失败 {errors} 个" + (f"\n\n最后错误：{last_err}" if last_err else ""),
+                f"导入 {done[0]} 个\n跳过(已存在) {done[1]} 个\n失败 {done[2]} 个" + (f"\n\n最后错误：{done[3]}" if done[3] else ""),
                 parent=win,
             )
-        self.root.after(0, finish)
+        self.root.after(0, _ui_post(finish))
 
     def _batch_import_progress(self, status_var, progress, i, total, imported, skipped, errors):
         status_var.set(f"({i}/{total}) 已导入 {imported} · 跳过 {skipped} · 失败 {errors}")
@@ -2522,10 +3580,8 @@ class ImageClassifierApp:
             video_listbox.delete(0, tk.END)
             displayed_videos.clear()
             files = self.file_manager.get_video_files()
-            try:
-                files = sorted(files, key=functools.cmp_to_key(lambda a, b: _win_logical_cmp(os.path.basename(a), os.path.basename(b))))
-            except Exception:
-                files = sorted(files, key=lambda p: os.path.basename(p).lower())
+            # 与图片列表、批量导入同一份自然序实现
+            files = _sorted_by_name(files)
             s = search_entry.get().lower()
             for p in files:
                 name = os.path.basename(p)
@@ -2927,30 +3983,11 @@ class ImageClassifierApp:
                     # 记录本次保存前该源文件是否已入库,异常兜底时只删本次新建的记录
                     pre_existing = bool(self.db.get_file(vid_path))
                     file_id = self.db.add_file(vid_path, file_name=os.path.basename(vid_path), file_size=file_size, media_kind=media_kind)
-                    base_folder = os.path.join(get_data_root(),'good', str(model_id))
-                    os.makedirs(base_folder, exist_ok=True)
-                    subs = []
-                    try:
-                        subs = [n for n in os.listdir(base_folder) if os.path.isdir(os.path.join(base_folder, n)) and n.isdigit()]
-                    except Exception:
-                        subs = []
-                    if not subs:
-                        sub_name = "001"
-                    else:
-                        last = sorted(subs)[-1]
-                        last_folder = os.path.join(base_folder, last)
-                        try:
-                            cnt = sum(1 for f in os.listdir(last_folder)
-                                      if os.path.isfile(os.path.join(last_folder, f)) and os.path.splitext(f)[1].lower() in self.VIDEO_EXTENSIONS)
-                        except Exception:
-                            cnt = 0
-                        if cnt >= 500:
-                            sub_name = f"{int(last)+1:03d}"
-                        else:
-                            sub_name = last
-                    target_folder = os.path.join(base_folder, sub_name)
-                    os.makedirs(target_folder, exist_ok=True)
+                    # 目录规则统一走 _resolve_good_subfolder。这里原本内联手抄了一份，且
+                    # 只统计 self.VIDEO_EXTENSIONS —— 同一文件夹里若有 .mp3/.m4a，
+                    # 与批量导入会得出不同的计数，导致滚动序号的时机不一致。
                     _, ext = os.path.splitext(vid_path)
+                    target_folder = self._resolve_good_subfolder(model_id, ext.lower(), media_kind)
                     new_filename = f"{file_id}{ext}"
                     new_path = os.path.join(target_folder, new_filename)
                     if os.path.exists(new_path):
@@ -3596,16 +4633,8 @@ class ImageClassifierApp:
                 for n in names:
                     last_id = self.db.add_model(n)
                 add_entry.delete(0, tk.END)
-                refresh_list()
-                if last_id:
-                    models = self.db.get_all_models()
-                    for i, model in enumerate(models):
-                        if model['id'] == last_id:
-                            model_listbox.selection_clear(0, tk.END)
-                            model_listbox.selection_set(i)
-                            model_listbox.see(i)
-                            on_model_select()
-                            break
+                # 新模特按 sort_order 排在最后，滚到它并选中（select_id 不在筛选结果里时只是不选中）
+                refresh_list(select_id=last_id, follow=True)
             except ValueError as e:
                 messagebox.showwarning("警告", str(e))
         
@@ -3621,16 +4650,22 @@ class ImageClassifierApp:
         ttk.Checkbutton(search_frame, text="仅显示有效", variable=active_only_var, command=lambda: filter_list()).pack(anchor=tk.W, padx=5)
         search_entry.bind('<KeyRelease>', lambda e: filter_list())
         
-        def filter_list():
+        def filter_list(select_id=None, follow=False):
+            """按搜索词/有效性过滤后用 refresh_listbox 重建列表（保留选中项与滚动位置）。"""
             search_text = search_entry.get().lower()
-            model_listbox.delete(0, tk.END)
             displayed_models.clear()
-            all_models = self.db.get_active_models() if active_only_var.get() else self.db.get_all_models()
+            all_models, _type_names = collect_model_rows(self.db)
+            if active_only_var.get():
+                all_models = [m for m in all_models if bool(m.get('is_active', 1))]
+            items = []
             for model in all_models:
-                display_text = model['name'] + ("（无效）" if not bool(model.get('is_active', 1)) and not active_only_var.get() else "")
+                display_text = model_type_display(model)
+                if not bool(model.get('is_active', 1)) and not active_only_var.get():
+                    display_text += "（无效）"
                 if not search_text or search_text in display_text.lower():
-                    model_listbox.insert(tk.END, display_text)
+                    items.append((model['id'], display_text))
                     displayed_models.append(model)
+            return refresh_listbox(model_listbox, items, selected_id=select_id, follow=follow)
         
         # 模特列表
         list_frame = ttk.LabelFrame(left_frame, text="模特列表")
@@ -3650,19 +4685,30 @@ class ImageClassifierApp:
         # 存储当前显示的模型列表（用于通过索引获取ID）
         displayed_models = []
         
-        def on_model_listbox_select(event):
+        def on_model_listbox_select(event=None):
             # 更新保存的选择状态
             selection = model_listbox.curselection()
             if selection:
                 saved_model_selection[:] = list(selection)
+            else:
+                # 选中被清掉（清空列表 / 筛选后选中项消失）时同步清掉缓存下标，
+                # 否则 get_selected_model_id() 会拿着旧下标指到列表里的另一个模特
+                saved_model_selection.clear()
             on_model_select()
         
-        model_listbox.bind('<<ListboxSelect>>', on_model_listbox_select)
+        def handle_model_listbox_event(event):
+            """refresh_listbox 触发的选中变化不算用户点击，跳过重复刷新。"""
+            if getattr(model_listbox, '_skip_select_once', False):
+                model_listbox._skip_select_once = False
+                return
+            on_model_listbox_select(event)
+        
+        model_listbox.bind('<<ListboxSelect>>', handle_model_listbox_event)
         scrollbar.config(command=model_listbox.yview)
         
         # 填充列表
-        def refresh_list():
-            filter_list()
+        def refresh_list(select_id=None, follow=False):
+            return filter_list(select_id=select_id, follow=follow)
         
         refresh_list()
         
@@ -3680,13 +4726,24 @@ class ImageClassifierApp:
                 return displayed_models[idx]['id']
             return None
         
+        def filter_list_index():
+            """当前选中项在 displayed_models 里的下标；未选中（或下标越界）返回 None。
+            
+            上移/下移必须走 saved_model_selection 而不是 model_listbox.curselection()：
+            点按钮时 Listbox 已经失焦，curselection() 可能是空的。
+            """
+            selection = saved_model_selection if saved_model_selection else model_listbox.curselection()
+            if not selection or not displayed_models:
+                return None
+            idx = selection[0]
+            if 0 <= idx < len(displayed_models):
+                return idx
+            return None
+        
         def edit_model():
-            selection = model_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个模特")
-                return
             model_id = get_selected_model_id()
             if not model_id:
+                messagebox.showwarning("警告", "请先选择一个模特")
                 return
             model = self.db.get_model(model_id)
             if not model:
@@ -3696,19 +4753,16 @@ class ImageClassifierApp:
             if new_name and new_name.strip():
                 try:
                     self.db.update_model(model_id, new_name.strip())
-                    refresh_list()
-                    on_model_select()
+                    # 用 id 而不是下标定位：改名只换文本，选中项不该跟着下标跑
+                    refresh_list(select_id=model_id)
                     messagebox.showinfo("成功", f"已更新模特: {new_name}")
                 except ValueError as e:
                     messagebox.showwarning("警告", str(e))
         
         def delete_model():
-            selection = model_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个模特")
-                return
             model_id = get_selected_model_id()
             if not model_id:
+                messagebox.showwarning("警告", "请先选择一个模特")
                 return
             model = self.db.get_model(model_id)
             if not model:
@@ -3728,11 +4782,10 @@ class ImageClassifierApp:
         
         def move_model_up():
             """向上移动模特"""
-            selection = model_listbox.curselection()
-            if not selection:
+            idx = filter_list_index()
+            if idx is None:
                 messagebox.showwarning("警告", "请先选择一个模特")
                 return
-            idx = selection[0]
             if idx == 0:
                 messagebox.showinfo("提示", "已经是第一个")
                 return
@@ -3741,34 +4794,58 @@ class ImageClassifierApp:
             model_id1 = displayed_models[idx]['id']
             model_id2 = displayed_models[idx - 1]['id']
             self.db.swap_model_order(model_id1, model_id2)
-            refresh_list()
-            # 恢复选择
-            model_listbox.selection_set(idx - 1)
-            on_model_select()
+            # 必须传 follow=True：选中项要跟着这个模特走到新位置，并且 see() 到可见。
+            # 只恢复选中不滚动的话，视图会停在"刷新后已被 Tk 归零"的位置 —— 也就是最高点。
+            refresh_list(select_id=model_id1, follow=True)
         
         def move_model_down():
             """向下移动模特"""
-            selection = model_listbox.curselection()
-            if not selection:
+            idx = filter_list_index()
+            if idx is None:
                 messagebox.showwarning("警告", "请先选择一个模特")
                 return
-            idx = selection[0]
             if idx >= len(displayed_models) - 1:
                 messagebox.showinfo("提示", "已经是最后一个")
                 return
             model_id1 = displayed_models[idx]['id']
             model_id2 = displayed_models[idx + 1]['id']
             self.db.swap_model_order(model_id1, model_id2)
-            refresh_list()
-            # 恢复选择
-            model_listbox.selection_set(idx + 1)
-            on_model_select()
+            refresh_list(select_id=model_id1, follow=True)
+        
+        def on_sort_models_by_type():
+            """一键按分类（模特类型）重排模特顺序，落库后刷新列表。"""
+            try:
+                models, _type_names = collect_model_rows(self.db)
+            except Exception as e:
+                messagebox.showerror("错误", f"读取模特失败: {str(e)}")
+                return
+            if not models:
+                messagebox.showinfo("提示", "还没有模特")
+                return
+            type_orders = {}
+            try:
+                for type_row in self.db.get_all_model_types():
+                    type_orders[type_row['id']] = type_row.get('sort_order')
+            except Exception:
+                type_orders = {}
+            ordered = build_model_type_sort_key(models, type_orders)
+            selected_id = get_selected_model_id()
+            try:
+                self.db.reorder_models_by_type([model_id for model_id, _text in ordered])
+            except Exception as e:
+                messagebox.showerror("错误", f"按分类排序失败: {str(e)}")
+                return
+            # 刷新即按新的 sort_order 重新取数，列表与库里的顺序不会各说各话
+            refresh_list(select_id=selected_id, follow=True)
+            grouped = len({m.get('model_type_id') for m in models if m.get('model_type_id')})
+            self.status_label.config(text=f"✓ 已按分类排序 {len(ordered)} 个模特（{grouped} 个分类）")
         
         ttk.Button(button_frame, text="上移", command=move_model_up).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="下移", command=move_model_down).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="按分类排序", command=on_sort_models_by_type).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="编辑", command=edit_model).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="删除", command=delete_model).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="刷新", command=lambda: (refresh_list(), on_model_select())).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="刷新", command=lambda: refresh_list()).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="关闭", command=manager_window.destroy).pack(side=tk.RIGHT, padx=5)
         
         # 中间：预览图和详细信息
@@ -3821,34 +4898,30 @@ class ImageClassifierApp:
         preview_button_frame.pack(fill=tk.X, padx=5, pady=5)
         
         def set_preview_image():
-            selection = model_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个模特")
-                return
             model_id = get_selected_model_id()
             if not model_id:
+                messagebox.showwarning("警告", "请先选择一个模特")
                 return
-            
-            # 选择图片文件
-            file_path = filedialog.askopenfilename(
-                title="选择预览图",
-                filetypes=[("图片文件", "*.jpg *.jpeg *.png *.gif *.bmp"), ("所有文件", "*.*")]
+
+            # 先从"该模特的已录入媒体"里随机挑（一次 10 条 + 换一批），也可以选本地图片；
+            # 选中后自动弹正方框裁成正方形头像存库
+            avatar_base64 = self.pick_preview_avatar(
+                manager_window, title="设置模特头像", model_id=model_id,
+                subtitle="从该模特已录入的图片/视频里挑一张，或从本地选择图片",
             )
-            if file_path:
-                try:
-                    self.db.update_model_preview(model_id, file_path)
-                    on_model_select()
-                    messagebox.showinfo("成功", "预览图已更新")
-                except Exception as e:
-                    messagebox.showerror("错误", f"更新预览图失败: {str(e)}")
+            if not avatar_base64:
+                return
+            try:
+                self.db.update_model_preview(model_id, avatar_base64)
+                on_model_select()
+                messagebox.showinfo("成功", "头像已更新")
+            except Exception as e:
+                messagebox.showerror("错误", f"更新预览图失败: {str(e)}")
         
         def remove_preview_image():
-            selection = model_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个模特")
-                return
             model_id = get_selected_model_id()
             if not model_id:
+                messagebox.showwarning("警告", "请先选择一个模特")
                 return
             
             if messagebox.askyesno("确认", "确定要删除预览图吗？"):
@@ -4330,15 +5403,9 @@ class ImageClassifierApp:
             try:
                 new_id = self.db.add_tag(name, category_id=cid)
                 add_entry.delete(0, tk.END)
-                refresh_list()
-                all_tags = self.db.get_tags_with_category_name()
-                for i, tag in enumerate(all_tags):
-                    if tag['id'] == new_id:
-                        tag_listbox.selection_clear(0, tk.END)
-                        tag_listbox.selection_set(i)
-                        tag_listbox.see(i)
-                        on_tag_select()
-                        break
+                # 新建的标签可能落在筛选条件之外（分类/搜索框），refresh_listbox 找不到它时
+                # 只是不选中，不会报错
+                refresh_list(select_id=new_id, follow=True)
             except ValueError as e:
                 messagebox.showwarning("警告", str(e))
         
@@ -4364,9 +5431,9 @@ class ImageClassifierApp:
         search_entry.bind('<KeyRelease>', lambda e: filter_list())
         category_filter_combo.bind('<<ComboboxSelected>>', lambda e: filter_list())
         
-        def filter_list():
+        def filter_list(select_id=None, follow=False):
+            """按搜索词/分类/有效性过滤后用 refresh_listbox 重建列表（保留选中项与滚动位置）。"""
             search_text = search_entry.get().lower()
-            tag_listbox.delete(0, tk.END)
             displayed_tags.clear()
             only_active = bool(active_only_var.get())
             all_tags = self.db.get_tags_with_category_name(only_active=only_active)
@@ -4376,13 +5443,15 @@ class ImageClassifierApp:
             if sel and sel != "全部":
                 cur = next((c for c in cats if c['name']==sel), None)
                 cid = cur['id'] if cur else None
+            items = []
             for tag in all_tags:
                 if cid and tag.get('category_id') != cid:
                     continue
                 display_text = tag['name'] + (f"({tag['category_name']})" if tag.get('category_name') else "")
                 if not search_text or search_text in display_text.lower():
-                    tag_listbox.insert(tk.END, display_text)
+                    items.append((tag['id'], display_text))
                     displayed_tags.append(tag)
+            return refresh_listbox(tag_listbox, items, selected_id=select_id, follow=follow)
         
         # 标签列表
         list_frame = ttk.LabelFrame(left_frame, text="标签列表")
@@ -4402,19 +5471,29 @@ class ImageClassifierApp:
         # 存储当前显示的标签列表（用于通过索引获取ID）
         displayed_tags = []
         
-        def on_tag_listbox_select(event):
+        def on_tag_listbox_select(event=None):
             # 更新保存的选择状态
             selection = tag_listbox.curselection()
             if selection:
                 saved_tag_selection[:] = list(selection)
+            else:
+                # 选中被清掉时同步清掉缓存下标，避免 get_selected_tag_id() 指到别的标签
+                saved_tag_selection.clear()
             on_tag_select()
         
-        tag_listbox.bind('<<ListboxSelect>>', on_tag_listbox_select)
+        def handle_tag_listbox_event(event):
+            """refresh_listbox 触发的选中变化不算用户点击，跳过重复刷新。"""
+            if getattr(tag_listbox, '_skip_select_once', False):
+                tag_listbox._skip_select_once = False
+                return
+            on_tag_listbox_select(event)
+        
+        tag_listbox.bind('<<ListboxSelect>>', handle_tag_listbox_event)
         scrollbar.config(command=tag_listbox.yview)
         
         # 填充列表
-        def refresh_list():
-            filter_list()
+        def refresh_list(select_id=None, follow=False):
+            return filter_list(select_id=select_id, follow=follow)
         
         refresh_list()
         
@@ -4432,13 +5511,20 @@ class ImageClassifierApp:
                 return displayed_tags[idx]['id']
             return None
         
+        def filter_list_index():
+            """当前选中标签在 displayed_tags 里的下标；未选中返回 None（走缓存下标，兼容失焦）。"""
+            selection = saved_tag_selection if saved_tag_selection else tag_listbox.curselection()
+            if not selection or not displayed_tags:
+                return None
+            idx = selection[0]
+            if 0 <= idx < len(displayed_tags):
+                return idx
+            return None
+        
         def edit_tag():
-            selection = tag_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个标签")
-                return
             tag_id = get_selected_tag_id()
             if not tag_id:
+                messagebox.showwarning("警告", "请先选择一个标签")
                 return
             tag = self.db.get_tag(tag_id)
             if not tag:
@@ -4448,19 +5534,15 @@ class ImageClassifierApp:
             if new_name and new_name.strip():
                 try:
                     self.db.update_tag(tag_id, new_name.strip())
-                    refresh_list()
-                    on_tag_select()
+                    refresh_list(select_id=tag_id)   # 按 id 定位：改名后选中的还是这个标签
                     messagebox.showinfo("成功", f"已更新标签: {new_name}")
                 except ValueError as e:
                     messagebox.showwarning("警告", str(e))
         
         def delete_tag():
-            selection = tag_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个标签")
-                return
             tag_id = get_selected_tag_id()
             if not tag_id:
+                messagebox.showwarning("警告", "请先选择一个标签")
                 return
             tag = self.db.get_tag(tag_id)
             if not tag:
@@ -4480,11 +5562,10 @@ class ImageClassifierApp:
         
         def move_tag_up():
             """向上移动标签"""
-            selection = tag_listbox.curselection()
-            if not selection:
+            idx = filter_list_index()
+            if idx is None:
                 messagebox.showwarning("警告", "请先选择一个标签")
                 return
-            idx = selection[0]
             if idx == 0:
                 messagebox.showinfo("提示", "已经是第一个")
                 return
@@ -4493,34 +5574,28 @@ class ImageClassifierApp:
             tag_id1 = displayed_tags[idx]['id']
             tag_id2 = displayed_tags[idx - 1]['id']
             self.db.swap_tag_order(tag_id1, tag_id2)
-            refresh_list()
-            # 恢复选择
-            tag_listbox.selection_set(idx - 1)
-            on_tag_select()
+            # follow=True：视图跟着这个标签走到新位置，别停在刷新前的位置（会看起来像跳回顶部）
+            refresh_list(select_id=tag_id1, follow=True)
         
         def move_tag_down():
             """向下移动标签"""
-            selection = tag_listbox.curselection()
-            if not selection:
+            idx = filter_list_index()
+            if idx is None:
                 messagebox.showwarning("警告", "请先选择一个标签")
                 return
-            idx = selection[0]
             if idx >= len(displayed_tags) - 1:
                 messagebox.showinfo("提示", "已经是最后一个")
                 return
             tag_id1 = displayed_tags[idx]['id']
             tag_id2 = displayed_tags[idx + 1]['id']
             self.db.swap_tag_order(tag_id1, tag_id2)
-            refresh_list()
-            # 恢复选择
-            tag_listbox.selection_set(idx + 1)
-            on_tag_select()
+            refresh_list(select_id=tag_id1, follow=True)
         
         ttk.Button(button_frame, text="上移", command=move_tag_up).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="下移", command=move_tag_down).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="编辑", command=edit_tag).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="删除", command=delete_tag).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="刷新", command=lambda: (refresh_list(), on_tag_select())).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="刷新", command=lambda: refresh_list()).pack(side=tk.LEFT, padx=5)
         def open_tag_category_manager():
             win = tk.Toplevel(manager_window)
             win.title("标签分类管理")
@@ -4689,33 +5764,15 @@ class ImageClassifierApp:
             name = category_combo.get()
             if not name or name == "无":
                 self.db.set_tag_category(tid, None)
-                try:
-                    refresh_list()
-                    idx = next((i for i,t in enumerate(displayed_tags) if t.get('id')==tid), None)
-                    if idx is not None:
-                        tag_listbox.selection_clear(0, tk.END)
-                        tag_listbox.selection_set(idx)
-                        tag_listbox.see(idx)
-                    on_tag_select()
-                    messagebox.showinfo("成功", "分类已保存：无")
-                except Exception:
-                    on_tag_select()
+                refresh_list(select_id=tid, follow=True)
+                messagebox.showinfo("成功", "分类已保存：无")
                 return
             cats = self.db.get_all_tag_categories()
             found = next((c for c in cats if c['name']==name), None)
             if found:
                 self.db.set_tag_category(tid, found['id'])
-                try:
-                    refresh_list()
-                    idx = next((i for i,t in enumerate(displayed_tags) if t.get('id')==tid), None)
-                    if idx is not None:
-                        tag_listbox.selection_clear(0, tk.END)
-                        tag_listbox.selection_set(idx)
-                        tag_listbox.see(idx)
-                    on_tag_select()
-                    messagebox.showinfo("成功", f"分类已保存：{found['name']}")
-                except Exception:
-                    on_tag_select()
+                refresh_list(select_id=tid, follow=True)
+                messagebox.showinfo("成功", f"分类已保存：{found['name']}")
             else:
                 messagebox.showwarning("警告", "未找到选中的分类名称，无法保存")
         ttk.Button(preview_frame, text="保存分类", command=save_tag_category).pack(fill=tk.X, pady=2)
@@ -4725,34 +5782,29 @@ class ImageClassifierApp:
         preview_button_frame.pack(fill=tk.X, padx=5, pady=5)
         
         def set_preview_image():
-            selection = tag_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个标签")
-                return
             tag_id = get_selected_tag_id()
             if not tag_id:
+                messagebox.showwarning("警告", "请先选择一个标签")
                 return
-            
-            # 选择图片文件
-            file_path = filedialog.askopenfilename(
-                title="选择预览图",
-                filetypes=[("图片文件", "*.jpg *.jpeg *.png *.gif *.bmp"), ("所有文件", "*.*")]
+
+            # 与模特头像同一套流程：先在该标签的已录入媒体里随机挑，再进正方框裁切
+            preview_base64 = self.pick_preview_avatar(
+                manager_window, title="设置标签预览图", tag_id=tag_id,
+                subtitle="从该标签已录入的图片/视频里挑一张，或从本地选择图片",
             )
-            if file_path:
-                try:
-                    self.db.update_tag_preview(tag_id, file_path)
-                    on_tag_select()
-                    messagebox.showinfo("成功", "预览图已更新")
-                except Exception as e:
-                    messagebox.showerror("错误", f"更新预览图失败: {str(e)}")
+            if not preview_base64:
+                return
+            try:
+                self.db.update_tag_preview(tag_id, preview_base64)
+                on_tag_select()
+                messagebox.showinfo("成功", "预览图已更新")
+            except Exception as e:
+                messagebox.showerror("错误", f"更新预览图失败: {str(e)}")
         
         def remove_preview_image():
-            selection = tag_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个标签")
-                return
             tag_id = get_selected_tag_id()
             if not tag_id:
+                messagebox.showwarning("警告", "请先选择一个标签")
                 return
             
             if messagebox.askyesno("确认", "确定要删除预览图吗？"):

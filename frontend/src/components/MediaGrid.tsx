@@ -12,6 +12,7 @@ import TypePicker from './TypePicker'
 import ModelPicker from './ModelPicker'
 import BulkBar from './BulkBar'
 import { scrollWindowToTop } from '../utils/scrollToTop'
+import { isInteractiveTarget } from '../utils/interactiveTarget'
 import { MEDIA_KIND_LABELS, coverUrl, formatDurationZh, formatFileSize, isVideoFile, mediaKindOf, stripMediaExtension } from '../utils/format'
 
 type Props = {
@@ -21,11 +22,18 @@ type Props = {
   strict: boolean
   minHeat?: number
   maxHeat?: number
+  /** 时长范围（毫秒，对应 files.duration_ms）；不传 = 该端不限 */
+  minDurationMs?: number
+  maxDurationMs?: number
+  /** 文件大小范围（字节，对应 files.file_size）；不传 = 该端不限 */
+  minSizeBytes?: number
+  maxSizeBytes?: number
   order: 'random' | 'duration' | 'duration_asc' | 'recent' | 'recent_asc' | 'heat' | 'heat_asc'
   randomMode: 'random' | 'true_random'
   trueRandomCacheEnabled: boolean
   seed: number
-  nameSearch?: string
+  /** 已防抖的搜索词（防抖在 App 的 useDebouncedSearch 里做，保证"打字期间零请求"） */
+  searchTerm?: string
   mediaKind: MediaKind | 'all'
   cardWidthTarget?: number
   locateRequest?: { fileId: string } | null
@@ -48,15 +56,8 @@ const getEstimatedCardHeight = (item: MediaItem, colWidth: number): number => {
   return colWidth * ratio + CARD_META_BLOCK + MASONRY_GAP
 }
 
-export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, nameSearch = '', mediaKind, cardWidthTarget = 300, locateRequest, onLocateRequest, onLocateRequestClear, onTagClick, onModelClick, onStatsChange }: Props) {
+export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, minHeat, maxHeat, minDurationMs, maxDurationMs, minSizeBytes, maxSizeBytes, order, randomMode, trueRandomCacheEnabled, seed, searchTerm = '', mediaKind, cardWidthTarget = 300, locateRequest, onLocateRequest, onLocateRequestClear, onTagClick, onModelClick, onStatsChange }: Props) {
   const PAGE_SIZE = 60
-  /** 搜索词防抖：输入过程中不逐字触发整页重载，250ms 静默后才真正请求 */
-  const [searchTerm, setSearchTerm] = useState(nameSearch)
-  useEffect(() => {
-    if (searchTerm === nameSearch) return
-    const t = window.setTimeout(() => setSearchTerm(nameSearch), 250)
-    return () => window.clearTimeout(t)
-  }, [nameSearch, searchTerm])
   const [items, setItems] = useState<MediaItem[]>([])
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
@@ -283,7 +284,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
     const prevPage = earliestPageRef.current - 1
     if (prevPage < 1 || loadingRef.current) return
     const sName = searchTerm.trim().toLowerCase()
-    const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
+    const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${minDurationMs ?? ''}|${maxDurationMs ?? ''}|${minSizeBytes ?? ''}|${maxSizeBytes ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
     setLoading(true)
     loadingRef.current = true
     try {
@@ -296,6 +297,10 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         strict,
         min_heat: minHeat,
         max_heat: maxHeat,
+        min_duration_ms: minDurationMs,
+        max_duration_ms: maxDurationMs,
+        min_size_bytes: minSizeBytes,
+        max_size_bytes: maxSizeBytes,
         order,
         seed: order === 'random' ? seed : undefined,
         name: searchTerm,
@@ -388,13 +393,10 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
       showToast(msg)
       // 通知侧边栏刷新模特计数
       window.dispatchEvent(new Event('cw:models-changed'))
-      if (modelIds.length === 1 && onModelClick) {
-        // 从旧模特筛选切到新模特，让文件直接显示在新模特这边
-        onModelClick(model.id)
-      } else {
-        // 文件已物理移动到新模特文件夹，刷新列表以加载新路径并清理旧筛选结果
-        triggerRefresh()
-      }
+      // 不跳转到新模特的筛选（onModelClick 会替换 modelIds）：
+      // 保持当前搜索条件不变，只按现有条件重新查询一次数据。
+      // 文件已物理移动到新模特文件夹，刷新列表即可加载新路径并清理旧结果。
+      triggerRefresh()
     } catch {
       showToast('批量更改模特失败')
     } finally {
@@ -409,7 +411,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   // 筛选条件或排序方式变化时，清空编辑模式下已选中的卡片
   useEffect(() => {
     setSelectedIds(new Set())
-  }, [modelIds, tagIds, excludeTagIds, strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, searchTerm, mediaKind])
+  }, [modelIds, tagIds, excludeTagIds, strict, minHeat, maxHeat, minDurationMs, maxDurationMs, minSizeBytes, maxSizeBytes, order, randomMode, trueRandomCacheEnabled, seed, searchTerm, mediaKind])
   useEffect(() => {
     if (!selectMode) return
     const onKey = (e: KeyboardEvent) => {
@@ -468,6 +470,9 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
 
   const onMasonryMouseDown = (e: React.MouseEvent) => {
     if (!selectMode || e.button !== 0) return
+    // 控件（定位 / 点赞 / 标签 / 勾选框…）上的按下永远不进入框选：
+    // 否则点这些按钮时指针抖动几像素就会被当成拖拽，误框住一片卡片，还会把这次点击吞掉。
+    if (isInteractiveTarget(e.target)) return
     e.preventDefault()
     const DRAG_THRESHOLD = 8
     const MIN_RECT = 8
@@ -643,16 +648,16 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
     if (locateRequest) {
       // 定位进行中 — 由 locate effect 管理页码跳转，此处只更新 filterKey
       const sName = searchTerm.trim().toLowerCase()
-      filterKeyRef.current = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
+      filterKeyRef.current = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${minDurationMs ?? ''}|${maxDurationMs ?? ''}|${minSizeBytes ?? ''}|${maxSizeBytes ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
       return
     }
     resetToFirstPage(true)
     setReloadHint(true)
     const sName = searchTerm.trim().toLowerCase()
-    filterKeyRef.current = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
+    filterKeyRef.current = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${minDurationMs ?? ''}|${maxDurationMs ?? ''}|${minSizeBytes ?? ''}|${maxSizeBytes ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
     const t = setTimeout(() => setReloadHint(false), 1200)
     return () => clearTimeout(t)
-  }, [modelIds.join(','), tagIds.join(','), excludeTagIds.join(','), strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, searchTerm, mediaKind, seed, refreshKey])
+  }, [modelIds.join(','), tagIds.join(','), excludeTagIds.join(','), strict, minHeat, maxHeat, minDurationMs, maxDurationMs, minSizeBytes, maxSizeBytes, order, randomMode, trueRandomCacheEnabled, searchTerm, mediaKind, seed, refreshKey])
 
   // 定位请求 effect — 加载目标页，前后页按需加载
   useEffect(() => {
@@ -662,7 +667,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
     locateFileIdRef.current = fileId
     locateProcessingRef.current = true
     const sName = searchTerm.trim().toLowerCase()
-    const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
+    const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${minDurationMs ?? ''}|${maxDurationMs ?? ''}|${minSizeBytes ?? ''}|${maxSizeBytes ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${sName}|${refreshKey}`
     ;(async () => {
       try {
         const pos = await fetchFilePosition(fileId, {
@@ -673,6 +678,10 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           strict,
           min_heat: minHeat,
           max_heat: maxHeat,
+          min_duration_ms: minDurationMs,
+          max_duration_ms: maxDurationMs,
+          min_size_bytes: minSizeBytes,
+          max_size_bytes: maxSizeBytes,
           name: searchTerm,
           media_kind: mediaKind,
           page_size: PAGE_SIZE,
@@ -696,6 +705,10 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           strict,
           min_heat: minHeat,
           max_heat: maxHeat,
+          min_duration_ms: minDurationMs,
+          max_duration_ms: maxDurationMs,
+          min_size_bytes: minSizeBytes,
+          max_size_bytes: maxSizeBytes,
           order,
           seed: order === 'random' ? seed : undefined,
           name: searchTerm,
@@ -809,7 +822,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
   useEffect(() => {
     const run = async () => {
       if (!hasMoreRef.current || loadingRef.current || locateProcessingRef.current) return
-      const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${searchTerm.trim().toLowerCase()}|${refreshKey}`
+      const filterSig = `${modelIds.join(',')}|${tagIds.join(',')}|${excludeTagIds.join(',')}|${strict}|${minHeat ?? ''}|${maxHeat ?? ''}|${minDurationMs ?? ''}|${maxDurationMs ?? ''}|${minSizeBytes ?? ''}|${maxSizeBytes ?? ''}|${order}|${randomMode}|${trueRandomCacheEnabled}|${seed}|${mediaKind}|${searchTerm.trim().toLowerCase()}|${refreshKey}`
       const key = `${page}|${filterSig}`
       if (fetchedKeysRef.current.has(key)) return
       const controller = new AbortController()
@@ -866,6 +879,10 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
           strict,
           min_heat: minHeat,
           max_heat: maxHeat,
+          min_duration_ms: minDurationMs,
+          max_duration_ms: maxDurationMs,
+          min_size_bytes: minSizeBytes,
+          max_size_bytes: maxSizeBytes,
           order,
           seed: order === 'random' ? seed : undefined,
           name: searchTerm,
@@ -878,7 +895,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         fetchedKeysRef.current.add(key)
         retryCountsRef.current.delete(key)
         res.items.forEach(it => pageOfRef.current.set(it.id, page))
-        const hasFilters = modelIds.length > 0 || tagIds.length > 0 || excludeTagIds.length > 0 || searchTerm.trim() !== '' || mediaKind !== 'all' || minHeat !== undefined || maxHeat !== undefined
+        const hasFilters = modelIds.length > 0 || tagIds.length > 0 || excludeTagIds.length > 0 || searchTerm.trim() !== '' || mediaKind !== 'all' || minHeat !== undefined || maxHeat !== undefined || minDurationMs !== undefined || maxDurationMs !== undefined || minSizeBytes !== undefined || maxSizeBytes !== undefined
         setItems(prev => {
           const seen = new Set(prev.map(i => i.id))
           const merged = [...prev]
@@ -930,7 +947,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
         retryTimerRef.current = null
       }
     }
-  }, [page, modelIds.join(','), tagIds.join(','), excludeTagIds.join(','), strict, minHeat, maxHeat, order, randomMode, trueRandomCacheEnabled, seed, searchTerm, mediaKind, refreshKey, selectMode, requestRetryTick])
+  }, [page, modelIds.join(','), tagIds.join(','), excludeTagIds.join(','), strict, minHeat, maxHeat, minDurationMs, maxDurationMs, minSizeBytes, maxSizeBytes, order, randomMode, trueRandomCacheEnabled, seed, searchTerm, mediaKind, refreshKey, selectMode, requestRetryTick])
 
   // ── 长翻页窗口裁剪 ─────────────────────────────────────────
   // 只保留最近 MAX_ITEMS 条：从头部丢弃旧页，控制 DOM 数量与内存。
@@ -1331,7 +1348,9 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
               if (d) setVMeta({ w: 0, h: 0, d })
             }
             if (kind === 'video') {
-              return <VideoPlayer src={src} onLoadedMetadata={onVideoMeta} autoplay initialVolume={0.08} />
+              // 高度预算与灯箱包裹层共用同一个 CSS 变量：VideoPlayer 会从它减去控件高度，
+              // 写死 90vh（组件默认）会让竖屏视频把两行播放控件顶到胶片条底下。
+              return <VideoPlayer src={src} onLoadedMetadata={onVideoMeta} autoplay initialVolume={0.08} style={{ maxHeight: 'var(--lb-video-max, 74vh)' }} />
             }
             if (kind === 'audio') {
               return (

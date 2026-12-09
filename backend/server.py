@@ -34,6 +34,7 @@ from backend.services.media_detector import (
     VIDEO_EXTENSIONS,
     AUDIO_EXTENSIONS,
 )
+from backend.services.library_layout import resolve_good_subfolder
 
 # CORS 白名单：生产同源访问不经过 CORS；仅 Vite dev (4398→4396) 与同源端口需要放行
 _ALLOWED_ORIGINS = [
@@ -106,37 +107,61 @@ db = Database()
 
 # 缺失 file_size 的记录在旧数据中偶尔存在。按路径缓存 stat 结果,
 # 避免每次翻页都去媒体盘做 isfile/getsize 两次元数据读取(减少盘片寻道与磨损)。
-_file_size_lock = threading.Lock()
-_file_size_cache = OrderedDict()  # path -> (size, expire_monotonic)
-_FILE_SIZE_CACHE_MAX = 8192
-_FILE_SIZE_CACHE_TTL = 30.0
+_file_stat_lock = threading.Lock()
+_file_stat_cache = OrderedDict()  # path -> (size, mtime, expire_monotonic)
+_FILE_STAT_CACHE_MAX = 8192
+_FILE_STAT_CACHE_TTL = 30.0
 
 
-def _get_cached_file_size(p):
+def _get_cached_file_stat(p):
+    """一次 stat 同时取回 (size, mtime)，带 TTL 缓存；取不到时返回 (None, None)。
+
+    mtime 是缩略图缓存失效的版本号来源：源文件被原地覆盖后 mtime 变化，
+    前端 URL 上的 ?v= 随之变化，浏览器才会重新取图（见 cover_version）。
+    合并成一个 stat 而不是各查一次，避免 /api/media 每行多付一次系统调用。
+    """
     if not p:
-        return None
+        return (None, None)
     try:
         abs_p = os.path.abspath(str(p))
     except Exception:
-        return None
+        return (None, None)
     now = time.monotonic()
-    with _file_size_lock:
-        hit = _file_size_cache.get(abs_p)
-        if hit is not None and hit[1] > now:
-            return hit[0]
+    with _file_stat_lock:
+        hit = _file_stat_cache.get(abs_p)
+        if hit is not None and hit[2] > now:
+            return (hit[0], hit[1])
         if hit is not None:
-            _file_size_cache.pop(abs_p, None)
+            _file_stat_cache.pop(abs_p, None)
     try:
         st = os.stat(abs_p)
     except OSError:
-        return None
+        return (None, None)
     size = int(st.st_size) if st.st_size else None
-    with _file_size_lock:
-        _file_size_cache[abs_p] = (size, now + _FILE_SIZE_CACHE_TTL)
-        _file_size_cache.move_to_end(abs_p)
-        while len(_file_size_cache) > _FILE_SIZE_CACHE_MAX:
-            _file_size_cache.popitem(last=False)
-    return size
+    mtime = int(st.st_mtime)
+    with _file_stat_lock:
+        _file_stat_cache[abs_p] = (size, mtime, now + _FILE_STAT_CACHE_TTL)
+        _file_stat_cache.move_to_end(abs_p)
+        while len(_file_stat_cache) > _FILE_STAT_CACHE_MAX:
+            _file_stat_cache.popitem(last=False)
+    return (size, mtime)
+
+
+def _get_cached_file_size(p):
+    return _get_cached_file_stat(p)[0]
+
+
+def _thumb_version(p):
+    """源文件 mtime（秒），作为 /api/thumb URL 的版本号。
+
+    刻意**不**走 _get_cached_file_stat 的 TTL 缓存：缓存会让"覆盖文件后刷新页面"
+    在过期前拿到旧版本号，浏览器于是继续用旧缩略图 —— 而这正是版本号要解决的问题。
+    热缓存下一次 os.stat 约 10µs，每页 60 行合计不到 1ms。
+    """
+    try:
+        return int(os.stat(p).st_mtime)
+    except OSError:
+        return None
 
 
 def _normalize_media_type(media_type: str) -> str:
@@ -169,7 +194,7 @@ def _handle_preset_error(exc: Exception):
         raise HTTPException(status_code=404, detail=str(exc).strip("'"))
     raise HTTPException(status_code=400, detail=str(exc))
 
-def _build_true_random_cache_key(model_ids, tag_ids, exclude_tag_ids, strict, min_heat, max_heat, name, media_kind):
+def _build_true_random_cache_key(model_ids, tag_ids, exclude_tag_ids, strict, min_heat, max_heat, min_duration_ms, max_duration_ms, min_size_bytes, max_size_bytes, name, media_kind):
     payload = {
         "model_ids": sorted([str(v) for v in (model_ids or []) if str(v).strip()]),
         "tag_ids": sorted([str(v) for v in (tag_ids or []) if str(v).strip()]),
@@ -177,6 +202,10 @@ def _build_true_random_cache_key(model_ids, tag_ids, exclude_tag_ids, strict, mi
         "strict": bool(strict),
         "min_heat": min_heat,
         "max_heat": max_heat,
+        "min_duration_ms": min_duration_ms,
+        "max_duration_ms": max_duration_ms,
+        "min_size_bytes": min_size_bytes,
+        "max_size_bytes": max_size_bytes,
         "name": (name or '').strip().lower(),
         "media_kind": media_kind or None,
     }
@@ -258,7 +287,82 @@ def get_models():
 @app.get("/api/tags")
 def get_tags():
     tags = db.get_tags_with_category_name(only_active=False)
-    return [{"id": t["id"], "name": t["name"], "category_name": t.get("category_name") or None, "file_count": t.get("file_count", 0)} for t in tags]
+    return [{"id": t["id"], "name": t["name"], "category_name": t.get("category_name") or None, "file_count": t.get("file_count", 0), "preview_image_path": _tag_preview_url(t)} for t in tags]
+
+
+# 预览图二进制签名 → MIME。库里存的是 main.py 裁好的 JPEG，但历史数据可能是 PNG/GIF，
+# 甚至是很久以前存的"文件路径"，所以按内容判类型，不写死 image/jpeg。
+_PREVIEW_SIGNATURES = (
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"RIFF", "image/webp"),
+)
+
+
+def _decode_preview_payload(raw):
+    """把 preview_image_path 的两种历史形态（base64 文本 / 文件路径）解成 (bytes, mime)。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None, None
+    if text.startswith("data:") and "," in text:
+        text = text.split(",", 1)[1]
+    # 去掉换行/空格：有些历史数据是 encodebytes 那种折行 base64，validate=True 会直接判非法
+    text = "".join(text.split())
+    data = None
+    candidate = _resolve_db_file_path(text)
+    if candidate and os.path.isfile(candidate):
+        try:
+            with open(candidate, "rb") as handle:
+                data = handle.read()
+        except Exception:
+            data = None
+    if data is None:
+        try:
+            data = base64.b64decode(text, validate=True)
+        except Exception:
+            return None, None
+    if not data:
+        return None, None
+    mime = "image/jpeg"
+    for signature, kind in _PREVIEW_SIGNATURES:
+        if data.startswith(signature):
+            mime = kind
+            break
+    return data, mime
+
+
+def _tag_preview_url(tag):
+    """标签预览图地址（没有预览图返回 None）。
+
+    **不把 base64 塞进 /api/tags**：标签数量会继续长，每个预览图几十 KB，塞进列表接口
+    等于每次首屏多下载几 MB（模特接口现在就是 data URL，14 个模特已经 2.5MB）。
+    这里返回独立端点地址，浏览器按标签各自缓存；`?v=` 取 updated_at 摘要，换过图 URL 就变。
+    """
+    tag_id = (tag or {}).get("id")
+    if not tag_id or not (tag or {}).get("preview_image_path"):
+        return None
+    version = str((tag or {}).get("updated_at") or "")
+    version = hashlib.md5(version.encode("utf-8")).hexdigest()[:10] if version else "0"
+    return f"/api/tags/{tag_id}/preview?v={version}"
+
+
+@app.get("/api/tags/{tag_id}/preview")
+def get_tag_preview(tag_id: str):
+    """标签预览图原图字节；没有预览图返回 404（前端 <img> 有 onError 兜底）。"""
+    tag = db.get_tag(tag_id)
+    if not tag:
+        raise HTTPException(status_code=404, detail="tag not found")
+    data, mime = _decode_preview_payload(tag.get("preview_image_path"))
+    if not data:
+        raise HTTPException(status_code=404, detail="no preview")
+    return Response(
+        content=data,
+        media_type=mime,
+        # 地址里带 ?v=updated_at 摘要，所以可以放心长缓存；换图会换 URL
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 @app.post("/api/tags/recalc")
 def recalc_tag_counts():
@@ -377,6 +481,10 @@ def get_media(
     strict: bool = True,
     min_heat: Optional[int] = Query(default=None),
     max_heat: Optional[int] = Query(default=None),
+    min_duration_ms: Optional[int] = Query(default=None),
+    max_duration_ms: Optional[int] = Query(default=None),
+    min_size_bytes: Optional[int] = Query(default=None),
+    max_size_bytes: Optional[int] = Query(default=None),
     order: Optional[str] = Query(default=None),
     seed: Optional[int] = Query(default=None),
     name: Optional[str] = Query(default=None),
@@ -399,6 +507,8 @@ def get_media(
                 and not use_true_random_cache and seed
                 and not mset and not tset and not exset
                 and not name and min_heat is None and max_heat is None
+                and min_duration_ms is None and max_duration_ms is None
+                and min_size_bytes is None and max_size_bytes is None
                 and kind is None):
             cached_payload = _RANDOM_PAGE1_CACHE.get(seed)
             if cached_payload is not None:
@@ -414,6 +524,10 @@ def get_media(
                 strict=strict,
                 min_heat=min_heat,
                 max_heat=max_heat,
+                min_duration_ms=min_duration_ms,
+                max_duration_ms=max_duration_ms,
+                min_size_bytes=min_size_bytes,
+                max_size_bytes=max_size_bytes,
                 name=name,
                 media_kind=kind,
             )
@@ -425,6 +539,10 @@ def get_media(
             strict=strict,
             min_heat=min_heat,
             max_heat=max_heat,
+            min_duration_ms=min_duration_ms,
+            max_duration_ms=max_duration_ms,
+            min_size_bytes=min_size_bytes,
+            max_size_bytes=max_size_bytes,
             offset=offset,
             limit=page_size,
             order=effective_order,
@@ -510,6 +628,20 @@ def get_media(
                     thumb = "data:image/svg+xml," + urllib.parse.quote(svg)
                 except Exception:
                     thumb = None
+            # 库内没有封面时前端会改用 /api/thumb 现生成，那条 URL 是 immutable 长缓存，
+            # 必须带上源文件 mtime 当版本号，否则覆盖同名文件后浏览器永远拿旧图。
+            # 只在真的会走 /api/thumb 时才算，避免给有封面的视频白付一次 stat。
+            cover_version = None
+            if not thumb:
+                try:
+                    sp = f.get("file_path")
+                    if sp:
+                        abs_sp = resolve_abs(sp, data_root=DATA_ROOT)
+                        if not sz:
+                            sz = _get_cached_file_size(abs_sp)
+                        cover_version = _thumb_version(abs_sp)
+                except Exception:
+                    cover_version = None
             result.append({
                 "id": f["id"],
                 "title": f.get("original_file_name") or f.get("file_name") or f.get("id"),
@@ -517,6 +649,7 @@ def get_media(
                 "file_type": f.get("file_type") or "unknown",
                 "media_kind": f.get("media_kind") or MEDIA_KIND_UNKNOWN,
                 "thumbnail_path": to_url(thumb if thumb else f.get("thumbnail_path")),
+                "cover_version": cover_version,
                 "file_size": sz,
                 "image_width": f.get("image_width"),
                 "image_height": f.get("image_height"),
@@ -713,55 +846,15 @@ def _bulk_blacklist(file_ids: List[str]):
 def _resolve_model_subfolder(model_id, media_kind=None, ext_l=''):
     """与桌面端保存一致的目录规则：data/good/<模特ID>/<3位序号>/。
 
-    图片每子文件夹最多 1000 个，视频/音频每子文件夹最多 500 个，
-    满额自动滚动到下一个序号文件夹。
+    实现在 backend/services/library_layout.py —— 与 main.py 的
+    _resolve_good_subfolder 共用同一份，别再在这里内联一份。
     """
-    base_folder = os.path.join(DATA_ROOT, "good", str(model_id))
-    os.makedirs(base_folder, exist_ok=True)
-    kind = (media_kind or '')
-    is_av = kind in (MEDIA_KIND_VIDEO, MEDIA_KIND_AUDIO) or (
-        not kind and ext_l in (VIDEO_EXTENSIONS | AUDIO_EXTENSIONS)
+    return resolve_good_subfolder(
+        DATA_ROOT, model_id, media_kind=media_kind, ext_l=ext_l,
+        image_extensions=IMAGE_EXTENSIONS,
+        video_extensions=VIDEO_EXTENSIONS,
+        audio_extensions=AUDIO_EXTENSIONS,
     )
-    if is_av:
-        limit = 500
-        allowed = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
-        def count_in(folder):
-            return sum(
-                1 for f in os.listdir(folder)
-                if os.path.isfile(os.path.join(folder, f))
-                and os.path.splitext(f)[1].lower() in allowed
-            )
-    else:
-        limit = 1000
-        allowed = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
-        def count_in(folder):
-            return sum(
-                1 for f in os.listdir(folder)
-                if os.path.isfile(os.path.join(folder, f))
-                and os.path.splitext(f)[1].lower() in allowed
-            )
-    subs = []
-    try:
-        subs = [n for n in os.listdir(base_folder)
-                if os.path.isdir(os.path.join(base_folder, n)) and n.isdigit()]
-    except Exception:
-        subs = []
-    if not subs:
-        sub_name = "001"
-    else:
-        last = sorted(subs)[-1]
-        last_folder = os.path.join(base_folder, last)
-        try:
-            cnt = count_in(last_folder)
-        except Exception:
-            cnt = 0
-        if cnt >= limit:
-            sub_name = f"{int(last) + 1:03d}"
-        else:
-            sub_name = last
-    target_folder = os.path.join(base_folder, sub_name)
-    os.makedirs(target_folder, exist_ok=True)
-    return target_folder
 
 
 def _unique_destination(folder, filename, timestamp=None):
@@ -907,6 +1000,35 @@ _THUMB_QUALITY = 80
 _RANDOM_PAGE1_CACHE: "OrderedDict[int, dict]" = OrderedDict()
 _RANDOM_PAGE1_CACHE_MAX = 3  # 只保留最近 3 个 seed（3 天）
 
+def _needs_exif_transpose(src) -> bool:
+    """只读 EXIF 判断是否真的需要转置。
+
+    ImageOps.exif_transpose() 会先 load() 整张全尺寸图、再 copy() 一份，即使
+    Orientation 缺失（返回的是拷贝，不是原对象）。一张 3040x5404 的 PNG 解码后
+    约 63MB，这一复制就翻成 126MB 峰值。库里绝大多数图没有 Orientation 标签，
+    所以先问一句再决定要不要付这个代价。
+    """
+    try:
+        return src.getexif().get(0x0112, 1) not in (None, 1)
+    except Exception:
+        # 读不到 EXIF 的格式（或损坏的 EXIF）当作"不需要转置"，
+        # 与 exif_transpose 自身"无标签即原样返回"的行为一致，且不会因此抛错。
+        return False
+
+
+def _thumb_needs_rebuild(src_path: str, out_path: str) -> bool:
+    """缩略图比源文件旧（或缺失）→ 需要重新生成。
+
+    缓存 key 只是路径的 sha1，不含 mtime，所以源文件被原地覆盖时旧图会永远留下。
+    这里不比 key 而比时间戳：缩略图总是读完源文件之后才写的，所以生成时刻
+    thumb_mtime > src_mtime 恒成立；一旦源文件变新，就说明它被替换过。
+    """
+    try:
+        return os.path.getmtime(src_path) > os.path.getmtime(out_path)
+    except OSError:
+        return True
+
+
 def _ensure_thumbnail(p: str, out_path: str) -> None:
     """为媒体文件生成缩略图（图片 resize / 视频首帧），临时文件 + 原子替换写入。"""
     ext = os.path.splitext(p)[1].lower()
@@ -914,9 +1036,21 @@ def _ensure_thumbnail(p: str, out_path: str) -> None:
     if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff"):
         from PIL import Image, ImageOps
         with Image.open(p) as src:
-            img = ImageOps.exif_transpose(src)
-            if img is src:
-                img = src.copy()
+            # draft 只对 JPEG 生效（走 libjpeg 的 DCT 缩放），PNG/GIF/WebP 是 no-op。
+            # 请求边长就写目标边长：draft 只会挑「解出来两个维度都 ≥ 请求值」的档位，
+            # 所以后面的 thumbnail() 永远是缩小、不会把图放大。
+            # 别改成 2 倍（如 960）——那会强制少降一档，反而更慢：
+            # 实测 7952x5492 的 JPEG，(480,480) 0.171s / PSNR 51.4dB，
+            # (960,960) 0.192s / PSNR 54.4dB，(1440,1440) 0.226s。两者都远超
+            # "无可感知差异"的 40dB，所以取更快的那个。
+            src.draft("RGB", (_THUMB_MAX_PIXELS, _THUMB_MAX_PIXELS))
+            if _needs_exif_transpose(src):
+                img = ImageOps.exif_transpose(src)
+                if img is src:
+                    img = src.copy()
+            else:
+                # 直接在 src 上 thumbnail（原地缩放），省掉整张全尺寸拷贝
+                img = src
             img.thumbnail((_THUMB_MAX_PIXELS, _THUMB_MAX_PIXELS), Image.Resampling.LANCZOS)
             # 透明图合成到深色底，避免 convert("RGB") 后 alpha 变黑
             if img.mode in ("RGBA", "LA", "P"):
@@ -942,6 +1076,15 @@ def _ensure_thumbnail(p: str, out_path: str) -> None:
     else:
         raise ValueError("unsupported media type for thumbnail")
     os.replace(tmp_path, out_path)
+    # 把缩略图的 mtime 钉到不低于源文件：源文件时间戳在未来时（相机时钟错、
+    # 备份还原、带时间戳的压缩包）_thumb_needs_rebuild 会永远为真，退化成每次
+    # 请求都重建一次。正常文件不受影响 —— 刚写完的 out_path 本来就比源文件新。
+    try:
+        src_mtime = os.path.getmtime(p)
+        if os.path.getmtime(out_path) < src_mtime:
+            os.utime(out_path, (src_mtime, src_mtime))
+    except OSError:
+        pass
 
 @app.get("/api/thumb")
 def get_thumb(path: str, request: Request):
@@ -951,17 +1094,23 @@ def get_thumb(path: str, request: Request):
     首屏 60 张并发拉原图导致加载慢。此端点按路径哈希生成 480px 缩略图并
     落盘（DATA_ROOT/.thumbs），浏览器端 immutable 长缓存：生成一次，之后秒开。
     生成失败（音频 / 损坏文件）返回 404，前端自动回退原图。
+
+    "immutable 一年"之所以安全，靠的是前端 URL 上带 cover_version（源文件 mtime）：
+    源文件被原地覆盖 → mtime 变 → URL 变 → 浏览器重新取图 → 这里发现缩略图比源文件旧
+    并重建。少了任何一半，覆盖同名文件后都会一直看到旧图。
     """
     p = _validate_file_path(_decode_b64_path(path))
     key = hashlib.sha1(os.path.normcase(os.path.abspath(p)).encode("utf-8")).hexdigest()
     thumb_dir = os.path.join(DATA_ROOT, ".thumbs")
     os.makedirs(thumb_dir, exist_ok=True)
     out_path = os.path.join(thumb_dir, key + ".jpg")
-    if not os.path.isfile(out_path):
+    if _thumb_needs_rebuild(p, out_path):
         try:
             _ensure_thumbnail(p, out_path)
         except Exception:
-            raise HTTPException(status_code=404, detail="thumbnail not available")
+            # 重建失败但旧图还在时继续用它——源文件临时读不了不该让卡片变空白
+            if not os.path.isfile(out_path):
+                raise HTTPException(status_code=404, detail="thumbnail not available")
     return FileResponse(
         out_path,
         media_type="image/jpeg",
@@ -1040,6 +1189,10 @@ def get_file_position(
     strict: bool = True,
     min_heat: Optional[int] = Query(default=None),
     max_heat: Optional[int] = Query(default=None),
+    min_duration_ms: Optional[int] = Query(default=None),
+    max_duration_ms: Optional[int] = Query(default=None),
+    min_size_bytes: Optional[int] = Query(default=None),
+    max_size_bytes: Optional[int] = Query(default=None),
     order: Optional[str] = Query(default=None),
     name: Optional[str] = Query(default=None),
     page_size: int = 30,
@@ -1062,6 +1215,10 @@ def get_file_position(
             strict=strict,
             min_heat=min_heat,
             max_heat=max_heat,
+            min_duration_ms=min_duration_ms,
+            max_duration_ms=max_duration_ms,
+            min_size_bytes=min_size_bytes,
+            max_size_bytes=max_size_bytes,
             name=name,
             order=effective_order,
             media_kind=kind,
