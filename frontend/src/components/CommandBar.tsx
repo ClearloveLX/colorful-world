@@ -381,6 +381,13 @@ function CommandBar({
             type="search"
             value={nameSearch}
             onChange={e => onNameSearchChange(e.target.value)}
+            onKeyDown={e => {
+              // Esc = 一键回到全量列表（搜索是最高频的操作，退出也必须一键）
+              if (e.key === 'Escape' && nameSearch) {
+                e.preventDefault()
+                onNameSearchChange('')
+              }
+            }}
             placeholder="搜索文件名…"
             aria-label="按文件名搜索"
           />

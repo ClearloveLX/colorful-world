@@ -369,22 +369,35 @@ export default function Filters({
                   {tagOpenGroups[group] !== false && (
                     <div className="chips" style={{ marginTop: 6 }}>
                       {list.map(t => (
-                        <span key={t.id} className={`tag-chip${selectedTags.includes(t.id) ? ' selected' : ''}${excludedTags.includes(t.id) ? ' exclude' : ''}`}>
+                        <span
+                          key={t.id}
+                          className={`tag-chip${selectedTags.includes(t.id) ? ' selected' : ''}${excludedTags.includes(t.id) ? ' exclude' : ''}`}
+                        >
                           <button
                             className={`tag-action-btn include-btn${selectedTags.includes(t.id) ? ' active' : ''}${btnBurst?.id === t.id && btnBurst.type === 'in' ? ' burst' : ''}`}
                             onClick={(e) => { e.stopPropagation(); e.currentTarget.blur(); applyInclude(t.id); }}
                             title="包含"
                           ><span className="tag-action-glyph">+</span></button>
-                          {t.preview_image_path ? (
-                            <img
-                              className="tag-avatar"
-                              src={t.preview_image_path}
-                              alt=""
-                              loading="lazy"
-                              onError={e => { e.currentTarget.style.display = 'none' }}
-                            />
-                          ) : null}
-                          <span>{t.name} <span className="file-count">({t.file_count ?? 0})</span></span>
+                          {/* 整条标签就是「包含」开关：原先只有左右两个 18px 小圆点可点，
+                              触屏上更是完全够不到 —— 点名字没反应是最费解的交互 */}
+                          <button
+                            type="button"
+                            className="tag-chip-main"
+                            onClick={(e) => { e.currentTarget.blur(); applyInclude(t.id); }}
+                            title={selectedTags.includes(t.id) ? `取消包含「${t.name}」` : `按标签筛选：${t.name}`}
+                            aria-pressed={selectedTags.includes(t.id)}
+                          >
+                            {t.preview_image_path ? (
+                              <img
+                                className="tag-avatar"
+                                src={t.preview_image_path}
+                                alt=""
+                                loading="lazy"
+                                onError={e => { e.currentTarget.style.display = 'none' }}
+                              />
+                            ) : null}
+                            <span>{t.name} <span className="file-count">({t.file_count ?? 0})</span></span>
+                          </button>
                           <button
                             className={`tag-action-btn exclude-btn${excludedTags.includes(t.id) ? ' active' : ''}${btnBurst?.id === t.id && btnBurst.type === 'ex' ? ' burst' : ''}`}
                             onClick={(e) => { e.stopPropagation(); e.currentTarget.blur(); applyExclude(t.id); }}

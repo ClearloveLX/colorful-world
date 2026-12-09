@@ -36,6 +36,7 @@ from backend.services.file_manager import FileManager
 from backend.services.file_order import natural_order_cmp, sorted_paths_by_name
 from backend.services.library_layout import resolve_good_subfolder
 from backend.services.preview_candidates import BATCH_SIZE, CandidatePool
+from backend.services import tag_ui
 from backend.services.media_detector import (
     MEDIA_KIND_AUDIO,
     MEDIA_KIND_IMAGE,
@@ -2280,8 +2281,17 @@ class ImageClassifierApp:
         model_cb.current(0)
         model_cb.pack(side=tk.LEFT, padx=6)
 
-        # ── 标签选择（滚动区） ──
-        ttk.Label(win, text="应用到所有文件的标签:").pack(anchor='w', padx=12, pady=(8, 2))
+        # ── 标签选择（搜索 + 滚动区） ──
+        # 标签一多，纯滚动列表就是"找得到也点得烦"；和「更改文件标签」对话框同一套：
+        # 输入即过滤、只剩一条时回车直接勾上、底部实时显示已选数量。
+        head_row = ttk.Frame(win)
+        head_row.pack(fill=tk.X, padx=12, pady=(8, 2))
+        ttk.Label(head_row, text="应用到所有文件的标签:").pack(side=tk.LEFT)
+        tag_search_var = tk.StringVar(master=win, value="")
+        tag_search = ttk.Entry(head_row, textvariable=tag_search_var, width=18)
+        tag_search.pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Label(head_row, text="搜索").pack(side=tk.RIGHT)
+        tag_hint_var = tk.StringVar(master=win, value="")
         tag_frame = ttk.Frame(win)
         tag_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
         canvas = tk.Canvas(tag_frame, highlightthickness=0)
@@ -2300,15 +2310,70 @@ class ImageClassifierApp:
 
         tag_vars = {}
         tags = self.db.get_tags_with_category_name(only_active=True)
-        grouped = OrderedDict()
+        # BooleanVar 建一次、跨过滤复用：搜到一半改搜索词，已勾的标签不会丢
         for t in tags:
-            grouped.setdefault(t.get('category_name') or '未分类', []).append(t)
-        for cat, items in grouped.items():
-            ttk.Label(inner, text=cat).pack(anchor='w', padx=4, pady=(8, 2))
-            for t in items:
-                v = tk.BooleanVar(value=False)
-                tag_vars[t['id']] = v
-                ttk.Checkbutton(inner, text=f"{t['name']} ({t.get('file_count', 0)})", variable=v).pack(anchor='w', padx=18)
+            tag_vars[t['id']] = tk.BooleanVar(master=win, value=False)
+
+        def selected_tag_names():
+            return [t['name'] for t in tags if tag_vars[t['id']].get()]
+
+        def update_tag_hint():
+            try:
+                tag_hint_var.set(tag_ui.selection_hint(selected_tag_names()))
+            except tk.TclError:
+                pass
+
+        def render_tags(query=""):
+            for child in inner.winfo_children():
+                child.destroy()
+            shown = tag_ui.filter_tags(tags, query)
+            if not shown:
+                ttk.Label(inner, text=f"没有匹配「{query.strip()}」的标签", foreground='#888')\
+                    .pack(anchor='w', padx=8, pady=10)
+                return
+            for cat, items in tag_ui.group_tags(shown):
+                ttk.Label(inner, text=cat).pack(anchor='w', padx=4, pady=(8, 2))
+                for t in items:
+                    ttk.Checkbutton(
+                        inner, text=f"{t['name']} ({t.get('file_count', 0)})",
+                        variable=tag_vars[t['id']], command=update_tag_hint,
+                    ).pack(anchor='w', padx=18)
+
+        render_tags()
+        update_tag_hint()
+        ttk.Label(win, textvariable=tag_hint_var, foreground="#3b7ddd").pack(anchor='w', padx=12, pady=(0, 4))
+
+        tag_render_job = {"id": None}
+
+        def schedule_tag_render(*_args):
+            if tag_render_job["id"] is not None:
+                try:
+                    win.after_cancel(tag_render_job["id"])
+                except Exception:
+                    pass
+            def do_render():
+                tag_render_job["id"] = None
+                render_tags(tag_search_var.get())
+            try:
+                tag_render_job["id"] = win.after(140, do_render)
+            except tk.TclError:
+                tag_render_job["id"] = None
+
+        tag_search_var.trace_add("write", schedule_tag_render)
+
+        def on_tag_search_key(event):
+            if event.keysym not in ('Return', 'KP_Enter'):
+                return None
+            single = tag_ui.only_match(tag_ui.filter_tags(tags, tag_search_var.get()))
+            if single is not None:
+                var = tag_vars[single['id']]
+                var.set(not var.get())
+                update_tag_hint()
+                tag_search_var.set("")
+                render_tags("")
+            return 'break'
+
+        tag_search.bind('<KeyPress>', on_tag_search_key)
 
         # ── 进度 ──
         status_var = tk.StringVar(value="准备就绪")
@@ -5350,7 +5415,46 @@ class ImageClassifierApp:
         
         # 记录当前打开的对话框
         self.current_dialog = manager_window
-        
+
+        # 底部状态条（非阻塞反馈）。
+        # 原来每个动作结束都弹一次 messagebox：「已更新标签」「已删除标签」「分类已保存」……
+        # 一次整理标签要点掉十几个弹窗，还挡着列表。反馈应该看得见、但不打断。
+        status_var = tk.StringVar(value="")
+        status_label = ttk.Label(manager_window, textvariable=status_var, anchor=tk.W,
+                                 foreground="#3b7ddd", padding=(8, 2))
+        status_label.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(0, 4))
+        status_job = {"id": None}
+
+        def set_status(text, error=False):
+            """底部一行状态：4.2 秒后自动消失，出错用红色。"""
+            try:
+                status_var.set(str(text))
+                status_label.configure(foreground="#b42318" if error else "#3b7ddd")
+            except tk.TclError:
+                return
+            if status_job["id"] is not None:
+                try:
+                    manager_window.after_cancel(status_job["id"])
+                except Exception:
+                    pass
+            def clear():
+                try:
+                    status_var.set("")
+                except tk.TclError:
+                    pass
+                status_job["id"] = None
+            try:
+                status_job["id"] = manager_window.after(4200, clear)
+            except tk.TclError:
+                status_job["id"] = None
+
+        def require_selection():
+            """挑一个标签；没有选中时就地提示，不再弹模态警告。"""
+            tag_id = get_selected_tag_id()
+            if not tag_id:
+                set_status("请先在列表里选一个标签", error=True)
+            return tag_id
+
         # 对话框关闭时清除引用并刷新分类UI
         def on_close():
             self.current_dialog = None
@@ -5392,7 +5496,8 @@ class ImageClassifierApp:
         def add_tag():
             name = add_entry.get().strip()
             if not name:
-                messagebox.showwarning("警告", "请输入标签名称")
+                set_status("请输入标签名称", error=True)
+                add_entry.focus_set()
                 return
             cats = refresh_add_categories()
             sel = category_combo_add.get()
@@ -5406,8 +5511,10 @@ class ImageClassifierApp:
                 # 新建的标签可能落在筛选条件之外（分类/搜索框），refresh_listbox 找不到它时
                 # 只是不选中，不会报错
                 refresh_list(select_id=new_id, follow=True)
+                set_status(f"已添加标签：{name}")
             except ValueError as e:
-                messagebox.showwarning("警告", str(e))
+                set_status(str(e), error=True)
+                add_entry.focus_set()
         
         ttk.Button(add_input_frame, text="添加", command=add_tag).pack(side=tk.LEFT, padx=5)
         
@@ -5419,6 +5526,16 @@ class ImageClassifierApp:
         search_entry.pack(fill=tk.X, padx=5, pady=5)
         category_filter_combo = ttk.Combobox(search_frame, state="readonly")
         category_filter_combo.pack(fill=tk.X, padx=5, pady=5)
+        # 排序：分类顺序（=库里 sort_order） / 使用最多 / 名称（拼音）
+        # 「使用最多」是整理标签时最需要的一眼：数量为 0 的标签可以直接清理，
+        # 而它们原本散落在分类里，只能一条条点开看。
+        sort_row = ttk.Frame(search_frame)
+        sort_row.pack(fill=tk.X, padx=5, pady=(0, 5))
+        ttk.Label(sort_row, text="排序").pack(side=tk.LEFT)
+        sort_order_var = tk.StringVar(value=tag_ui.SORT_LABELS[tag_ui.ORDER_BY_FIELD])
+        sort_combo = ttk.Combobox(sort_row, state="readonly", textvariable=sort_order_var,
+                                  values=list(tag_ui.SORT_LABELS.values()))
+        sort_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(5, 0))
         active_only_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(search_frame, text="仅显示有效", variable=active_only_var, command=lambda: filter_list()).pack(anchor=tk.W, padx=5)
         def refresh_category_filter():
@@ -5430,7 +5547,18 @@ class ImageClassifierApp:
         refresh_category_filter()
         search_entry.bind('<KeyRelease>', lambda e: filter_list())
         category_filter_combo.bind('<<ComboboxSelected>>', lambda e: filter_list())
-        
+        sort_combo.bind('<<ComboboxSelected>>', lambda e: filter_list())
+        # 上移/下移按钮在列表之后才创建；这里先占位，filter_list 会按排序方式启用/禁用它们
+        reorder_buttons = []
+
+        def current_sort_order():
+            """下拉框文案 → tag_ui 的排序键（未知值退回分类顺序）。"""
+            label = sort_order_var.get()
+            for key, text in tag_ui.SORT_LABELS.items():
+                if text == label:
+                    return key
+            return tag_ui.ORDER_BY_FIELD
+
         def filter_list(select_id=None, follow=False):
             """按搜索词/分类/有效性过滤后用 refresh_listbox 重建列表（保留选中项与滚动位置）。"""
             search_text = search_entry.get().lower()
@@ -5443,15 +5571,24 @@ class ImageClassifierApp:
             if sel and sel != "全部":
                 cur = next((c for c in cats if c['name']==sel), None)
                 cid = cur['id'] if cur else None
+            scoped = [t for t in all_tags if not cid or t.get('category_id') == cid]
+            matched = tag_ui.filter_tags(scoped, search_text)
+            ordered = tag_ui.sort_tags(matched, current_sort_order())
             items = []
-            for tag in all_tags:
-                if cid and tag.get('category_id') != cid:
-                    continue
-                display_text = tag['name'] + (f"({tag['category_name']})" if tag.get('category_name') else "")
-                if not search_text or search_text in display_text.lower():
-                    items.append((tag['id'], display_text))
-                    displayed_tags.append(tag)
-            return refresh_listbox(tag_listbox, items, selected_id=select_id, follow=follow)
+            for tag in ordered:
+                items.append((tag['id'], tag_ui.tag_row_label(tag)))
+                displayed_tags.append(tag)
+            if not items and search_text.strip():
+                set_status(f"没有匹配「{search_entry.get().strip()}」的标签")
+            refresh_listbox(tag_listbox, items, selected_id=select_id, follow=follow)
+            # 只按分类顺序时上移/下移才有意义（否则是拿两个不相邻的 sort_order 互换）
+            reorderable = tag_ui.can_reorder(current_sort_order())
+            for btn in reorder_buttons:
+                try:
+                    btn.state(["!disabled"] if reorderable else ["disabled"])
+                except Exception:
+                    pass
+            return None
         
         # 标签列表
         list_frame = ttk.LabelFrame(left_frame, text="标签列表")
@@ -5522,9 +5659,8 @@ class ImageClassifierApp:
             return None
         
         def edit_tag():
-            tag_id = get_selected_tag_id()
+            tag_id = require_selection()
             if not tag_id:
-                messagebox.showwarning("警告", "请先选择一个标签")
                 return
             tag = self.db.get_tag(tag_id)
             if not tag:
@@ -5535,39 +5671,41 @@ class ImageClassifierApp:
                 try:
                     self.db.update_tag(tag_id, new_name.strip())
                     refresh_list(select_id=tag_id)   # 按 id 定位：改名后选中的还是这个标签
-                    messagebox.showinfo("成功", f"已更新标签: {new_name}")
+                    set_status(f"已更新标签：{new_name.strip()}")
                 except ValueError as e:
-                    messagebox.showwarning("警告", str(e))
+                    set_status(str(e), error=True)
         
         def delete_tag():
-            tag_id = get_selected_tag_id()
+            tag_id = require_selection()
             if not tag_id:
-                messagebox.showwarning("警告", "请先选择一个标签")
                 return
             tag = self.db.get_tag(tag_id)
             if not tag:
                 return
             
-            if messagebox.askyesno("确认", f"确定要删除标签 '{tag['name']}' 吗？"):
+            if messagebox.askyesno("确认", f"确定要删除标签 '{tag['name']}' 吗？", parent=manager_window):
                 self.db.delete_tag(tag_id)
                 refresh_list()
                 model_listbox.delete(0, tk.END)
                 model_info_label.config(text="未选择标签")
                 preview_canvas.delete("all")
                 preview_label.config(text="未选择标签")
-                messagebox.showinfo("成功", f"已删除标签: {tag['name']}")
+                set_status(f"已删除标签：{tag['name']}")
                 # 更新当前图片信息
                 if self.current_file_id:
                     self.update_image_info()
         
         def move_tag_up():
             """向上移动标签"""
+            if not tag_ui.can_reorder(current_sort_order()):
+                set_status("只有「分类顺序」排序下才能上下移动", error=True)
+                return
             idx = filter_list_index()
             if idx is None:
-                messagebox.showwarning("警告", "请先选择一个标签")
+                set_status("请先在列表里选一个标签", error=True)
                 return
             if idx == 0:
-                messagebox.showinfo("提示", "已经是第一个")
+                set_status("已经是第一个")
                 return
             if idx >= len(displayed_tags):
                 return
@@ -5579,20 +5717,27 @@ class ImageClassifierApp:
         
         def move_tag_down():
             """向下移动标签"""
+            if not tag_ui.can_reorder(current_sort_order()):
+                set_status("只有「分类顺序」排序下才能上下移动", error=True)
+                return
             idx = filter_list_index()
             if idx is None:
-                messagebox.showwarning("警告", "请先选择一个标签")
+                set_status("请先在列表里选一个标签", error=True)
                 return
             if idx >= len(displayed_tags) - 1:
-                messagebox.showinfo("提示", "已经是最后一个")
+                set_status("已经是最后一个")
                 return
             tag_id1 = displayed_tags[idx]['id']
             tag_id2 = displayed_tags[idx + 1]['id']
             self.db.swap_tag_order(tag_id1, tag_id2)
             refresh_list(select_id=tag_id1, follow=True)
         
-        ttk.Button(button_frame, text="上移", command=move_tag_up).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="下移", command=move_tag_down).pack(side=tk.LEFT, padx=5)
+        move_up_btn = ttk.Button(button_frame, text="上移", command=move_tag_up)
+        move_up_btn.pack(side=tk.LEFT, padx=5)
+        move_down_btn = ttk.Button(button_frame, text="下移", command=move_tag_down)
+        move_down_btn.pack(side=tk.LEFT, padx=5)
+        # 记下这两个按钮，filter_list 里按「排序方式」启用/禁用（按数量/名称排序时它们无意义）
+        reorder_buttons.extend([move_up_btn, move_down_btn])
         ttk.Button(button_frame, text="编辑", command=edit_tag).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="删除", command=delete_tag).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="刷新", command=lambda: refresh_list()).pack(side=tk.LEFT, padx=5)
@@ -5726,7 +5871,43 @@ class ImageClassifierApp:
             ttk.Button(bf, text="删除", command=delete_cat).pack(side=tk.LEFT, padx=5)
             ttk.Button(bf, text="关闭", command=win.destroy).pack(side=tk.RIGHT, padx=5)
         ttk.Button(button_frame, text="分类管理", command=open_tag_category_manager).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="关闭", command=manager_window.destroy).pack(side=tk.RIGHT, padx=5)
+        # 用 on_close 而不是 destroy：它会把 self.current_dialog 清空，
+        # 否则下次打开时 self.current_dialog 仍指向已销毁的窗口
+        ttk.Button(button_frame, text="关闭", command=on_close).pack(side=tk.RIGHT, padx=5)
+
+        # ── 键盘操作 ────────────────────────────────────────────────
+        # 整理标签的循环是「找到 → 改名 / 改分类 / 删掉」，全程在列表和搜索框之间来回。
+        # 让这个循环不用摸鼠标：F2/回车 编辑、Delete 删除、Ctrl+F 搜索、Esc 清搜索再关窗。
+        def _is_text_widget(widget):
+            return isinstance(widget, (ttk.Entry, tk.Entry, tk.Text, ttk.Combobox, tk.Spinbox))
+
+        def on_manager_key(event):
+            focus = manager_window.focus_get()
+            keysym = event.keysym
+            if keysym == 'Escape':
+                # 有搜索词先清搜索，再按一次才关窗（避免顺手把窗口关了）
+                if search_entry.get():
+                    search_entry.delete(0, tk.END)
+                    filter_list()
+                    set_status("已清空搜索")
+                else:
+                    on_close()
+                return 'break'
+            if keysym == 'F2' or (keysym == 'Return' and not _is_text_widget(focus)):
+                edit_tag()
+                return 'break'
+            if keysym == 'Delete' and not _is_text_widget(focus):
+                delete_tag()
+                return 'break'
+            if keysym.lower() == 'f' and (event.state & 0x4):
+                search_entry.focus_set()
+                search_entry.select_range(0, tk.END)
+                return 'break'
+            return None
+
+        manager_window.bind('<KeyPress>', on_manager_key)
+        # 双击一行 = 编辑（列表里最自然的"打开"手势）
+        tag_listbox.bind('<Double-Button-1>', lambda e: edit_tag())
         
         # 中间：预览图和详细信息
         middle_frame = ttk.Frame(tag_pane)
@@ -5765,16 +5946,16 @@ class ImageClassifierApp:
             if not name or name == "无":
                 self.db.set_tag_category(tid, None)
                 refresh_list(select_id=tid, follow=True)
-                messagebox.showinfo("成功", "分类已保存：无")
+                set_status("分类已保存：无")
                 return
             cats = self.db.get_all_tag_categories()
             found = next((c for c in cats if c['name']==name), None)
             if found:
                 self.db.set_tag_category(tid, found['id'])
                 refresh_list(select_id=tid, follow=True)
-                messagebox.showinfo("成功", f"分类已保存：{found['name']}")
+                set_status(f"分类已保存：{found['name']}")
             else:
-                messagebox.showwarning("警告", "未找到选中的分类名称，无法保存")
+                set_status("未找到选中的分类名称，无法保存", error=True)
         ttk.Button(preview_frame, text="保存分类", command=save_tag_category).pack(fill=tk.X, pady=2)
         
         # 预览图操作按钮
@@ -5782,9 +5963,8 @@ class ImageClassifierApp:
         preview_button_frame.pack(fill=tk.X, padx=5, pady=5)
         
         def set_preview_image():
-            tag_id = get_selected_tag_id()
+            tag_id = require_selection()
             if not tag_id:
-                messagebox.showwarning("警告", "请先选择一个标签")
                 return
 
             # 与模特头像同一套流程：先在该标签的已录入媒体里随机挑，再进正方框裁切
@@ -5797,23 +5977,22 @@ class ImageClassifierApp:
             try:
                 self.db.update_tag_preview(tag_id, preview_base64)
                 on_tag_select()
-                messagebox.showinfo("成功", "预览图已更新")
+                set_status("预览图已更新")
             except Exception as e:
-                messagebox.showerror("错误", f"更新预览图失败: {str(e)}")
+                set_status(f"更新预览图失败: {str(e)}", error=True)
         
         def remove_preview_image():
-            tag_id = get_selected_tag_id()
+            tag_id = require_selection()
             if not tag_id:
-                messagebox.showwarning("警告", "请先选择一个标签")
                 return
             
-            if messagebox.askyesno("确认", "确定要删除预览图吗？"):
+            if messagebox.askyesno("确认", "确定要删除预览图吗？", parent=manager_window):
                 try:
                     self.db.update_tag_preview(tag_id, None)
                     on_tag_select()
-                    messagebox.showinfo("成功", "预览图已删除")
+                    set_status("预览图已删除")
                 except Exception as e:
-                    messagebox.showerror("错误", f"删除预览图失败: {str(e)}")
+                    set_status(f"删除预览图失败: {str(e)}", error=True)
         
         ttk.Button(preview_button_frame, text="设置预览图", command=set_preview_image).pack(fill=tk.X, pady=2)
         ttk.Button(preview_button_frame, text="删除预览图", command=remove_preview_image).pack(fill=tk.X, pady=2)
@@ -5822,31 +6001,29 @@ class ImageClassifierApp:
         def update_tag_active_btn():
             tag_active_btn.config(text=("设为无效" if tag_active_state['active'] else "设为有效"))
         def on_toggle_tag_active():
-            tid = get_selected_tag_id()
+            tid = require_selection()
             if not tid:
                 return
             try:
-                self.db.update_tag_active(tid, not tag_active_state['active'])
-                tag_active_state['active'] = not tag_active_state['active']
+                new_state = not tag_active_state['active']
+                self.db.update_tag_active(tid, new_state)
+                tag_active_state['active'] = new_state
                 update_tag_active_btn()
                 on_tag_select()
+                set_status("标签已设为有效" if new_state else "标签已设为无效")
             except Exception as e:
-                messagebox.showerror("错误", f"更新有效性失败: {str(e)}")
+                set_status(f"更新有效性失败: {str(e)}", error=True)
         def save_tag_desc():
-            selection = tag_listbox.curselection()
-            if not selection:
-                messagebox.showwarning("警告", "请先选择一个标签")
-                return
-            tag_id = get_selected_tag_id()
+            tag_id = require_selection()
             if not tag_id:
                 return
             desc = tag_desc_text.get("1.0", tk.END).strip()
             try:
                 self.db.update_tag_description(tag_id, desc)
                 on_tag_select()
-                messagebox.showinfo("成功", "简介已保存")
+                set_status("简介已保存")
             except Exception as e:
-                messagebox.showerror("错误", f"保存简介失败: {str(e)}")
+                set_status(f"保存简介失败: {str(e)}", error=True)
         ttk.Button(preview_frame, text="保存简介", command=save_tag_desc).pack(fill=tk.X, pady=2)
         tag_active_btn = ttk.Button(preview_frame, text="设为无效", command=on_toggle_tag_active)
         tag_active_btn.pack(fill=tk.X, pady=2)
@@ -6180,46 +6357,106 @@ class ImageClassifierApp:
 
         tag_dialog = tk.Toplevel(parent)
         tag_dialog.title(title)
-        tag_dialog.geometry("600x720")
+        tag_dialog.geometry("660x720")
         tag_dialog.transient(parent)
         tag_dialog.grab_set()
 
         tag_frame = ttk.LabelFrame(tag_dialog, text="选择标签（可多选）")
         tag_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
+        # ── 搜索框：标签一多，靠眼睛在六列复选框里找就是不现实 ──────────
+        # 输入 → 只剩匹配项；只剩一条时按回车直接勾上，并把搜索框清空等下一个词，
+        # 于是"给一张图打三四个标签"变成：搜 → 回车 → 搜 → 回车 → Ctrl+回车保存。
+        search_row = ttk.Frame(tag_frame)
+        search_row.pack(fill=tk.X, padx=6, pady=(6, 2))
+        search_var = tk.StringVar(master=tag_dialog, value="")
+        search_entry = ttk.Entry(search_row, textvariable=search_var)
+        search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # 每个标签一个 BooleanVar：建立一次、跨过滤复用，
+        # 所以"搜到一半改了筛选"不会把已经勾好的选择丢掉
+        tag_vars = {tag['id']: tk.BooleanVar(master=tag_dialog, value=tag['id'] in current_tag_ids)
+                    for tag in all_tags}
+        columns = 6
+
+        hint_var = tk.StringVar(master=tag_dialog, value="")
+        ttk.Label(tag_frame, textvariable=hint_var, anchor=tk.W, foreground="#3b7ddd")\
+            .pack(fill=tk.X, padx=6, pady=(0, 4))
+
+        def selected_names():
+            return [tag['name'] for tag in all_tags if tag_vars[tag['id']].get()]
+
+        def update_hint():
+            try:
+                hint_var.set(tag_ui.selection_hint(selected_names()))
+            except tk.TclError:
+                pass
+
         tag_canvas, tag_scrollbar, tag_scrollable_frame = self._create_scrollable_frame(tag_frame)
-        tag_canvas.configure(height=560)
+        tag_canvas.configure(height=470)
         tag_canvas.bind("<MouseWheel>", lambda e: tag_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
         tag_scrollable_frame.bind("<MouseWheel>", lambda e: tag_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
         tag_canvas.pack(side="left", fill="both", expand=True)
         tag_scrollbar.pack(side="right", fill="y")
 
-        tag_vars = {}
-        columns = 6
-        groups = {}
-        ordered_keys = []
-        for tag in all_tags:
-            key = tag.get('category_id') or 'UNCATEGORIZED'
-            if key not in groups:
-                groups[key] = {
-                    'name': tag.get('category_name') or '未分类',
-                    'tags': []
-                }
-                ordered_keys.append(key)
-            groups[key]['tags'].append(tag)
-        for key in ordered_keys:
-            group = groups[key]
-            section = ttk.LabelFrame(tag_scrollable_frame, text=group['name'])
-            section.pack(fill=tk.X, expand=False, padx=2, pady=2)
-            for c in range(columns):
-                section.grid_columnconfigure(c, weight=1)
-            for i, tag in enumerate(group['tags']):
-                var = tk.BooleanVar()
-                tag_vars[tag['id']] = var
-                if tag['id'] in current_tag_ids:
-                    var.set(True)
-                cb = ttk.Checkbutton(section, text=tag['name'], variable=var)
-                cb.grid(row=i // columns, column=i % columns, sticky="w", padx=2, pady=1)
+        def render(query=""):
+            """按搜索词重建复选框（分类分组顺序沿用数据库，未分类垫底）。"""
+            for child in tag_scrollable_frame.winfo_children():
+                child.destroy()
+            shown = tag_ui.filter_tags(all_tags, query)
+            if not shown:
+                ttk.Label(tag_scrollable_frame, text=f"没有匹配「{query.strip()}」的标签",
+                          foreground="#888").pack(padx=12, pady=22)
+                return
+            for label, rows in tag_ui.group_tags(shown):
+                section = ttk.LabelFrame(tag_scrollable_frame, text=f"{label}（{len(rows)}）")
+                section.pack(fill=tk.X, expand=False, padx=2, pady=2)
+                for c in range(columns):
+                    section.grid_columnconfigure(c, weight=1)
+                for i, tag in enumerate(rows):
+                    ttk.Checkbutton(
+                        section, text=tag['name'], variable=tag_vars[tag['id']],
+                        command=update_hint,
+                    ).grid(row=i // columns, column=i % columns, sticky="w", padx=2, pady=1)
+
+        # 边输边过滤，但 140ms 内不重建（几百个复选框逐键重建会明显卡手）
+        render_job = {"id": None}
+
+        def schedule_render(*_args):
+            if render_job["id"] is not None:
+                try:
+                    tag_dialog.after_cancel(render_job["id"])
+                except Exception:
+                    pass
+            def do_render():
+                render_job["id"] = None
+                render(search_var.get())
+            try:
+                render_job["id"] = tag_dialog.after(140, do_render)
+            except tk.TclError:
+                render_job["id"] = None
+
+        search_var.trace_add("write", schedule_render)
+
+        render("")
+        update_hint()
+
+        def scroll_to_first_selected():
+            """打开时把视图落在第一个已选标签上（一个文件常有十来个标签）。"""
+            checked = [i for i, tag in enumerate(all_tags) if tag_vars[tag['id']].get()]
+            if not checked:
+                return
+            total = max(len(all_tags) - 1, 1)
+            try:
+                tag_canvas.update_idletasks()
+                tag_canvas.yview_moveto(max(0.0, (checked[0] / total) - 0.06))
+            except tk.TclError:
+                pass
+
+        try:
+            tag_dialog.after(30, scroll_to_first_selected)
+        except tk.TclError:
+            pass
 
         def save_tag_changes(next_file=False):
             selected_tag_ids = [tag_id for tag_id, var in tag_vars.items() if var.get()]
@@ -6228,9 +6465,41 @@ class ImageClassifierApp:
                 if on_saved is not None:
                     on_saved(file_id, selected_tag_ids, bool(next_file))
                 tag_dialog.destroy()
-                messagebox.showinfo("成功", "标签已更新！", parent=parent)
+                # 保存后不再弹「标签已更新」：对话框关闭 + 列表刷新本身就是反馈，
+                # 连续给多张图打标签时，这个弹窗每张都要点一次。
             except Exception as e:
-                messagebox.showerror("错误", f"更新标签失败:\n{str(e)}", parent=parent)
+                messagebox.showerror("错误", f"更新标签失败:\n{str(e)}", parent=tag_dialog)
+
+        def on_search_key(event):
+            if event.keysym in ('Return', 'KP_Enter'):
+                hits = tag_ui.filter_tags(all_tags, search_var.get())
+                single = tag_ui.only_match(hits)
+                if single is not None:
+                    # 只有一条命中时才"回车即勾选"；多义时不替用户猜
+                    var = tag_vars[single['id']]
+                    var.set(not var.get())
+                    update_hint()
+                    search_var.set("")
+                    render("")
+                return 'break'
+            if event.keysym == 'Escape':
+                tag_dialog.destroy()
+                return 'break'
+            return None
+
+        search_entry.bind('<KeyPress>', on_search_key)
+
+        def on_dialog_key(event):
+            focus = tag_dialog.focus_get()
+            if event.keysym == 'Escape':
+                tag_dialog.destroy()
+                return 'break'
+            if event.keysym in ('Return', 'KP_Enter') and focus is not search_entry:
+                save_tag_changes(False)
+                return 'break'
+            return None
+
+        tag_dialog.bind('<KeyPress>', on_dialog_key)
 
         button_frame = ttk.Frame(tag_dialog)
         button_frame.pack(fill=tk.X, padx=10, pady=10)
@@ -6238,6 +6507,13 @@ class ImageClassifierApp:
         if show_next_button:
             ttk.Button(button_frame, text="保存并下一张", command=lambda: save_tag_changes(True)).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="取消", command=tag_dialog.destroy).pack(side=tk.LEFT, padx=5)
+        ttk.Label(button_frame, text="回车 保存 · Esc 取消 · 搜索框回车勾选唯一结果",
+                  foreground="#888").pack(side=tk.RIGHT, padx=6)
+
+        try:
+            search_entry.focus_set()
+        except tk.TclError:
+            pass
 
     def open_file_browser(self):
         """打开文件回显窗口"""

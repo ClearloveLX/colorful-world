@@ -1381,6 +1381,7 @@ export default function MediaGrid({ modelIds, tagIds, excludeTagIds, strict, min
       <TagPicker
         open={pickerOpen.type !== null}
         title={pickerOpen.type === 'add' ? '批量添加标签' : '批量移除标签'}
+        mode={pickerOpen.type === 'remove' ? 'remove' : 'add'}
         onClose={() => setPickerOpen({ type:null })}
         onApply={async (tagIdsSel: string[]) => {
           const ids = Array.from(selectedIds)

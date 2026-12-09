@@ -107,7 +107,9 @@
   /* Motion — 弹而克制 */
   --ease: cubic-bezier(0.25, 0.1, 0.25, 1.0);
   --ease-in: cubic-bezier(0.42, 0, 1.0, 1.0);
-  --ease-out: cubic-bezier(0, 0, 0.58, 1.0);
+  /* 比内置 ease-out 更"冲"的一条：起步更快、尾巴更收，同样 200ms 会显得更利落。
+     内置的 cubic-bezier(0,0,0.58,1) 前段太软，误以为是掉帧。 */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
 
@@ -4308,6 +4310,132 @@ html[data-effects="off"] .card .card-glare { opacity: 0; }
   .cmdbar-search { max-width: none; }
   .cmdbar-inner > .cmdbar-divider { display: none; }
   .sidebar-curation-head { padding-bottom: 18px; margin-bottom: 18px; }
+}
+
+/* ── 标签操作层：按压反馈 / 整块可点 / 触屏可达 ────────────────────
+   标签是这个库里最常用的操作对象（筛选用它、批量打标用它、桌面端也用它），
+   所以三件事必须落实：按下去有回弹、整条胶囊都是命中区、窄屏与触屏都能排除。
+
+   1) 按压反馈：可点的东西按下必须"沉"一下（0.97 + 120ms），否则手会觉得界面没听见。
+      只动 transform，不动布局。 */
+.tag-chip {
+  transition: border-color 0.18s var(--ease), background 0.18s var(--ease),
+    color 0.18s var(--ease), transform 0.12s var(--ease-out);
+}
+.tag-chip:active { transform: scale(0.97); }
+
+/* 2) 整块可点：名字本身是按钮（原来只有左右两个 18px 小圆点能点，
+   点名字毫无反应；触屏上小圆点干脆看不到）。 */
+.tag-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: inherit;
+}
+.tag-chip-main:focus-visible {
+  outline: 2px solid rgba(162, 193, 242, 0.9);
+  outline-offset: 3px;
+}
+.tag-chip:has(.tag-chip-main:focus-visible) {
+  border-color: rgba(162, 193, 242, 0.6);
+  color: var(--text);
+}
+
+/* 3) 选择器里的状态与提示 */
+.tag-picker-count {
+  margin-left: 10px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #cfe0ff;
+  background: rgba(103, 153, 254, 0.16);
+  border: 1px solid rgba(137, 181, 249, 0.32);
+}
+.tag-picker-panel .tag-chip:focus-visible {
+  outline: 2px solid rgba(162, 193, 242, 0.9);
+  outline-offset: 2px;
+}
+.tag-picker-empty {
+  padding: 34px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.tag-picker-hint {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding-top: 10px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.tag-picker-hint span { white-space: nowrap; }
+
+/* 4) 触屏 / 无 hover 设备：hover 只会是"点完粘住"的假状态。
+   卡片不得保持放大或抬起，标签的 +/- 必须常显且更好按。 */
+@media (hover: none), (pointer: coarse) {
+  .card:hover .card-tilt {
+    --tilt-lift: 0px;
+    --tilt-scale: 1;
+    --tilt-rx: 0deg;
+    --tilt-ry: 0deg;
+  }
+  .card:hover .card-cover img { transform: none; filter: none; }
+  .card:hover .card-cover::after { transform: translateX(-130%); }
+  .card:hover .card-glare { opacity: 0; }
+  .tag-chip { padding-left: 26px; padding-right: 26px; }
+  .tag-chip .tag-action-btn {
+    width: 22px;
+    height: 22px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .tag-picker-tags .tag-chip { padding-left: 12px; padding-right: 12px; }
+}
+
+/* ── 按压反馈：所有"按得下去"的控件都要沉一下 ────────────────────
+   指针落下的那 100ms 是用户唯一能确认"界面听见了"的时刻。此前只有卡片与少数
+   按钮有按压态，工具栏、分段、筛选胶囊按下去毫无反应 —— 手感是钝的。
+   只动 transform（合成层，不触发重排），时长 120ms，与卡片按压同一节奏。 */
+.tool-btn,
+.chip,
+.cmdbar-seg-btn,
+.cmdbar-icon-btn,
+.cmdbar-toggle,
+.cmdbar-effects,
+.cmdbar-reset,
+.cmdbar-range-clear,
+.cmdbar-search-clear,
+.refresh-btn {
+  transition-property: border-color, background-color, color, box-shadow, opacity, transform;
+  transition-duration: 0.18s, 0.18s, 0.18s, 0.18s, 0.18s, 0.12s;
+  transition-timing-function: var(--ease), var(--ease), var(--ease), var(--ease), var(--ease), var(--ease-out);
+}
+.tool-btn:active:not(:disabled),
+.chip:active,
+.cmdbar-seg-btn:active,
+.cmdbar-icon-btn:active,
+.cmdbar-toggle:active,
+.cmdbar-effects:active,
+.cmdbar-reset:active,
+.cmdbar-range-clear:active,
+.cmdbar-search-clear:active,
+.refresh-btn:active,
+.heat-chip:active:not(:disabled),
+.tag-action-btn:active:not(.disabled) {
+  transform: scale(0.97);
 }
 
 /* 特效关闭（命令栏开关）→ 停掉全部动画与过渡 */
